@@ -82,7 +82,9 @@ Deno.test("packaged delivery workflow hands the commit and PR to mere-delivery",
   );
   assertEquals(text.includes("maintainerContext:"), false);
   assertEquals(text.includes("descriptionPolicy:"), false);
-  assertEquals(text.includes("body: ${{ inputs.body }}"), true);
+  assertEquals(text.includes("rationale: ${{ inputs.rationale }}"), true);
+  assertEquals(text.includes("commitMessage:"), false);
+  assertEquals(text.includes("body: ${{ inputs.body }}"), false);
   assertEquals(text.includes("issueAction: ${{ inputs.issueAction }}"), true);
   assertEquals(text.includes("profile: mere\n"), true);
   assertEquals(text.includes("repository: jhuntwork/mere\n"), true);

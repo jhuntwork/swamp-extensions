@@ -82,9 +82,10 @@ inputs:
       minLength: 1
       default: merelinux-recipe-smoke
       description: '@jeremy/mere-shell binding sharing the dev model Mere root.'
-    commitMessage:
+    rationale:
       type: string
-      minLength: 1
+      default: ""
+      description: Optional user-facing reason the proposal matters; validation evidence belongs in checkDetail.
     title:
       type: string
       minLength: 1
@@ -108,11 +109,6 @@ inputs:
       required: [kind, problem, rationale]
       additionalProperties: false
       description: Optional reviewer context for changes that need explanation.
-    body:
-      type: string
-      maxLength: 65535
-      default: ""
-      description: Optional compatibility input; when provided it must equal the commit body. The delivery workflow derives the pull-request body from commitMessage.
     prModel:
       type: string
       minLength: 1
@@ -142,7 +138,6 @@ inputs:
     - recipePath
     - packages
     - smokeArgv
-    - commitMessage
     - title
 jobs:
   - name: prepare
@@ -320,7 +315,7 @@ jobs:
             branch: ${{ inputs.branch }}
             baseSha: ${{ inputs.baseSha }}
             allowedPaths: ${{ inputs.allowedPaths }}
-            commitMessage: ${{ inputs.commitMessage }}
+            rationale: ${{ inputs.rationale }}
             title: ${{ inputs.title }}
             profile: merelinux
             repository: jhuntwork/merelinux

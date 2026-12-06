@@ -78,35 +78,17 @@ Deno.test("deliver-change refuses a message that breaks the profile before it co
       ["mere", "Fix a leak", "Bad/Branch"],
     ];
     for (const [profile, message, branch] of cases) {
-      const run = await json(dir, [
-        "workflow",
-        "run",
-        "@jeremy/mere-delivery/deliver-change",
-        "--input",
-        "worktreePath=/nonexistent",
-        "--input",
-        `branch=${branch}`,
-        "--input",
-        "baseSha=" + "a".repeat(40),
-        "--input",
-        'allowedPaths:json=["src/a.zig"]',
-        "--input",
-        `commitMessage=${message}`,
-        "--input",
-        `title=${message.split("\n")[0]}`,
-        "--input",
-        "body=",
-        "--input",
-        `profile=${profile}`,
-        "--input",
-        "repository=jhuntwork/mere",
-        "--input",
-        "prBinding=mere-pr",
-        "--input",
-        "checkName=validation",
-        "--input",
-        "checkDetail=Covered.",
-      ]);
+      const separator = message.indexOf("\n\n");
+      const subject = separator < 0 ? message : message.slice(0, separator);
+      const rationale = separator < 0 ? "" : message.slice(separator + 2);
+      const run = await deliver(dir, "/nonexistent", "a".repeat(40), {
+        subject,
+        rationale,
+        profile,
+        branch,
+        repository: "jhuntwork/mere",
+        prBinding: "mere-pr",
+      });
       assertEquals(run.status, "failed", message);
       const steps = (run.jobs as {
         steps: { name: string; status: string; error?: string }[];
@@ -160,14 +142,23 @@ async function fixture(dir: string, message: string, commitIt: boolean) {
   return { remote, work, base, sh };
 }
 
+interface DeliveryInputs {
+  subject: string;
+  rationale?: string;
+  profile?: string;
+  branch?: string;
+  checkDetail?: string;
+  issue?: number;
+  issueAction?: string;
+  repository?: string;
+  prBinding?: string;
+}
+
 async function deliver(
   dir: string,
   work: string,
   base: string,
-  body: string,
-  message: string,
-  issue = 0,
-  issueAction = "reference",
+  input: DeliveryInputs,
 ) {
   return await json(dir, [
     "workflow",
@@ -176,31 +167,29 @@ async function deliver(
     "--input",
     `worktreePath=${work}`,
     "--input",
-    "branch=bump-x-2",
+    `branch=${input.branch ?? "bump-x-2"}`,
     "--input",
     `baseSha=${base}`,
     "--input",
     'allowedPaths:json=["recipe.kdl"]',
     "--input",
-    `commitMessage=${message}`,
+    `title=${input.subject}`,
     "--input",
-    `title=${message.split("\n")[0]}`,
+    `rationale=${input.rationale ?? ""}`,
     "--input",
-    `body=${body}`,
+    `profile=${input.profile ?? "merelinux"}`,
     "--input",
-    "profile=merelinux",
+    `repository=${input.repository ?? "jhuntwork/merelinux"}`,
     "--input",
-    "repository=jhuntwork/merelinux",
-    "--input",
-    "prBinding=pr",
+    `prBinding=${input.prBinding ?? "pr"}`,
     "--input",
     "checkName=validation",
     "--input",
-    "checkDetail=Covered.",
+    `checkDetail=${input.checkDetail ?? "Covered."}`,
     "--input",
-    `issue=${issue}`,
+    `issue=${input.issue ?? 0}`,
     "--input",
-    `issueAction=${issueAction}`,
+    `issueAction=${input.issueAction ?? "reference"}`,
   ]);
 }
 
@@ -232,32 +221,36 @@ async function repoWithExtensions(dir: string) {
   assertEquals(created.code, 0, created.stderr);
 }
 
-type Step = { name: string; status: string; error?: string };
+type Step = {
+  name: string;
+  status: string;
+  error?: string;
+  outputs?: Record<string, unknown>;
+};
 const stepsOf = (run: { jobs: { steps: Step[] }[] }) =>
   run.jobs.flatMap((j) => j.steps);
 
-Deno.test("the delivery rejects an independently authored Markdown PR body", async () => {
+Deno.test("the workflow refuses validation evidence copied into the rationale", async () => {
   const dir = await Deno.makeTempDir({ prefix: "mere-delivery-it-" });
   try {
     await repoWithExtensions(dir);
-    const commitMessage =
-      "Add a package\n\nThe package adds the runtime dependency.";
+    const subject = "Add a package";
+    const checkDetail = "The build passed.";
+    const rationale = `The package adds the runtime dependency.\n\n${checkDetail}`;
     const { remote, work, base, sh } = await fixture(
       dir,
-      commitMessage,
+      `${subject}\n\n${rationale}`,
       false,
     );
-    const run = await deliver(
-      dir,
-      work,
-      base,
-      "# Why\n\nUsers need the runtime dependency for this package.",
-      commitMessage,
-    );
-    assertEquals(run.status, "failed");
-    const steps = stepsOf(run);
-    const find = (n: string) => steps.find((s) => s.name === n);
-    assertEquals(find("prepare-body")?.status, "failed");
+    const run = await deliver(dir, work, base, {
+      subject,
+      rationale,
+      checkDetail,
+    });
+    const find = (name: string) => stepsOf(run).find((step) => step.name === name);
+    assertEquals(find("compose-text")?.status, "succeeded");
+    assertEquals(find("prepare-body")?.status, "succeeded");
+    assertEquals(find("assert-text-contract")?.status, "failed");
     assertEquals(find("commit")?.status, "skipped");
     assertEquals(find("push")?.status, "skipped");
     assertEquals(await sh(work, "rev-parse", "HEAD"), base);
@@ -267,31 +260,35 @@ Deno.test("the delivery rejects an independently authored Markdown PR body", asy
   }
 });
 
-Deno.test("the delivery preserves a PR body that matches the commit body", async () => {
+Deno.test("the delivery composes commit and PR text from title and rationale", async () => {
   const dir = await Deno.makeTempDir({ prefix: "mere-delivery-it-" });
   try {
     await repoWithExtensions(dir);
-    const operatorMessage =
-      "Add a package\n\nNo host installation or kernel changes.";
+    const subject = "Add a package";
+    const rationale = "No host installation or kernel changes.";
+    const checkDetail = "Build and smoke tests passed in the isolated profile.";
     const { remote, work, base, sh } = await fixture(
       dir,
-      operatorMessage,
+      `${subject}\n\n${rationale}`,
       false,
     );
-    const run = await deliver(
-      dir,
-      work,
-      base,
-      "No host installation or kernel changes.",
-      operatorMessage,
-    );
-    const find = (n: string) => stepsOf(run).find((s) => s.name === n);
-    assertEquals(run.status, "failed");
+    const run = await deliver(dir, work, base, {
+      subject,
+      rationale,
+      checkDetail,
+    });
+    const find = (name: string) => stepsOf(run).find((step) => step.name === name);
+    assertEquals(find("compose-text")?.status, "succeeded");
+    assertEquals(find("prepare-body")?.status, "succeeded");
+    assertEquals(find("assert-text-contract")?.status, "succeeded");
     assertEquals(find("check-description")?.status, "succeeded");
     assertEquals(find("commit")?.status, "succeeded");
     assertEquals(find("push")?.status, "succeeded");
+    assertEquals(find("compose-text")?.outputs?.commitMessage, `${subject}\n\n${rationale}`);
+    assertEquals(find("prepare-body")?.outputs?.body, rationale);
+    assertEquals(String(find("compose-text")?.outputs?.commitMessage).includes(checkDetail), false);
+    assertEquals(String(find("prepare-body")?.outputs?.body).includes(checkDetail), false);
     assertEquals(await sh(remote, "branch", "--list", "bump-x-2") !== "", true);
-    assertEquals(await sh(work, "rev-parse", "HEAD") !== base, true);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -301,22 +298,17 @@ Deno.test("a fixes issue action uses the closing reference from the commit body"
   const dir = await Deno.makeTempDir({ prefix: "mere-delivery-it-" });
   try {
     await repoWithExtensions(dir);
-    const commitMessage = "Add a package\n\nFixes #42";
-    const { remote, work, base, sh } = await fixture(
-      dir,
-      commitMessage,
-      false,
-    );
-    const run = await deliver(
-      dir,
-      work,
-      base,
-      "Fixes #42",
-      commitMessage,
-      42,
-      "fixes",
-    );
-    const find = (n: string) => stepsOf(run).find((s) => s.name === n);
+    const subject = "Add a package";
+    const rationale = "Fixes #42";
+    const message = subject + String.fromCharCode(10, 10) + rationale;
+    const { remote, work, base, sh } = await fixture(dir, message, false);
+    const run = await deliver(dir, work, base, {
+      subject,
+      rationale,
+      issue: 42,
+      issueAction: "fixes",
+    });
+    const find = (name: string) => stepsOf(run).find((step) => step.name === name);
     assertEquals(run.status, "failed");
     assertEquals(find("prepare-body")?.status, "succeeded");
     assertEquals(find("check-message")?.status, "succeeded");
@@ -337,7 +329,7 @@ Deno.test("a branch that already has its commit is not committed twice, and a di
       true,
     );
     const before = await sh(work, "rev-parse", "HEAD");
-    const run = await deliver(dir, work, base, "", "x: upgrade to 2");
+    const run = await deliver(dir, work, base, { subject: "x: upgrade to 2" });
     const steps = stepsOf(run);
     const find = (n: string) => steps.find((s) => s.name === n);
     assertEquals(find("status")?.status, "succeeded");
@@ -362,7 +354,7 @@ Deno.test("a first run commits the allowed paths, then pushes the commit it made
       "x: upgrade to 2",
       false,
     );
-    await deliver(dir, work, base, "", "x: upgrade to 2");
+    await deliver(dir, work, base, { subject: "x: upgrade to 2" });
     const head = await sh(work, "rev-parse", "HEAD");
     assertEquals(head === base, false);
     assertEquals(await sh(work, "log", "-1", "--format=%s"), "x: upgrade to 2");
@@ -384,7 +376,7 @@ Deno.test("a path outside the allowed list stops the run before the push", async
     await Deno.writeTextFile(join(work, "other.kdl"), "x\n");
     await sh(work, "add", "other.kdl");
     await sh(work, "commit", "-q", "-m", "x: upgrade to 2");
-    const run = await deliver(dir, work, base, "", "x: upgrade to 2");
+    const run = await deliver(dir, work, base, { subject: "x: upgrade to 2" });
     const find = (n: string) => stepsOf(run).find((s) => s.name === n);
     assertEquals(find("assert-scoped")?.status, "failed");
     assertEquals(find("push")?.status, "skipped");
@@ -401,7 +393,7 @@ Deno.test("a branch with no change at all stops before the push instead of publi
     const { remote, work, base, sh } = await fixture(dir, "x", false);
     // Undo the edit the fixture made: a clean tree sitting on the base commit.
     await sh(work, "checkout", "--", "recipe.kdl");
-    const run = await deliver(dir, work, base, "", "x: upgrade to 2");
+    const run = await deliver(dir, work, base, { subject: "x: upgrade to 2" });
     const find = (n: string) => stepsOf(run).find((s) => s.name === n);
     assertEquals(run.status, "failed");
     assertEquals(find("status")?.status, "succeeded");

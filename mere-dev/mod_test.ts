@@ -82,8 +82,9 @@ Deno.test("packaged MereLinux workflow preserves the recipe delivery boundaries"
       "methodName: run",
       "workdir: /",
       'workflowIdOrName: "@jeremy/mere-delivery/deliver-change"',
-      "commitMessage: ${{ inputs.commitMessage }}",
-      "issueAction: ${{ inputs.issueAction }}",
+      "rationale: ${{ inputs.rationale }}",
+      "title: ${{ inputs.title }}",
+      "checkDetail: The recipe validated, built, imported, installed, and passed its exact-argv smoke check.",
       "profile: merelinux",
       "repository: jhuntwork/merelinux",
     ]

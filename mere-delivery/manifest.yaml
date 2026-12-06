@@ -1,12 +1,11 @@
 manifestVersion: 1
 name: "@jeremy/mere-delivery"
-version: "2026.11.18.1"
+version: "2026.12.06.1"
 description: >-
   Commit and branch standards for Mere repositories, held as named profiles,
-  plus the one workflow that derives an exact-match pull-request body from the
-  commit message, applies explicit issue references or closing keywords, commits
-  only the allowed paths, pushes without force, and opens and verifies a pull
-  request through @jeremy/github-pr.
+  plus the workflow that composes commit and PR text from a subject and rationale,
+  keeps validation evidence separate, applies explicit issue references, commits
+  only allowed paths, pushes without force, and opens and verifies the PR.
 repository: "https://github.com/jhuntwork/swamp-extensions"
 license: MIT
 paths:

@@ -182,10 +182,9 @@ jobs:
             branch: ${{ "bump-" + inputs.recipe.split("/")[1] + "-release-" + string(int(data.latest(inputs.recipeBinding, "recipe-" + inputs.recipe.split("/")[0] + "-" + inputs.recipe.split("/")[1]).attributes.release) + 1) }}
             baseSha: ${{ data.latest(inputs.recipeBinding, "change-" + inputs.recipe.split("/")[1]).attributes.baseCommit }}
             allowedPaths: ${{ [data.latest(inputs.recipeBinding, "change-" + inputs.recipe.split("/")[1]).attributes.path] }}
-            commitMessage: >-
-              ${{ inputs.recipe.split("/")[1] + ": rebuild release " + string(data.latest(inputs.recipeBinding, "change-" + inputs.recipe.split("/")[1]).attributes.release.after) }}
             title: >-
               ${{ inputs.recipe.split("/")[1] + ": rebuild release " + string(data.latest(inputs.recipeBinding, "change-" + inputs.recipe.split("/")[1]).attributes.release.after) }}
+            rationale: ${{ inputs.reason }}
             profile: merelinux
             repository: jhuntwork/merelinux
             prBinding: ${{ inputs.prBinding }}

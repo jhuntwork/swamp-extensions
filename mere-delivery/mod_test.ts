@@ -1,4 +1,5 @@
 import { assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
+import { parse } from "jsr:@std/yaml@1.0.12";
 import { model, runCheck } from "./mod.ts";
 import { PROFILE_NAMES, PROFILES } from "./profiles.ts";
 
@@ -53,9 +54,34 @@ Deno.test("preparePullRequestBody derives the exact commit body", async () => {
   );
 });
 
+Deno.test("composeDeliveryText records evidence separately from commit and PR text", async () => {
+  const { written, context } = recorder();
+  const subject = "herdr-core: upgrade to 0.1.23";
+  const rationale = "A static PIE lets hc run without host shared libraries.";
+  const checkDetail = "The x86_64 ELF has no interpreter or DT_NEEDED entries.";
+  await model.methods.composeDeliveryText.execute(
+    model.methods.composeDeliveryText.arguments.parse({
+      subject,
+      rationale,
+      checkName: "recipe-validation",
+      checkDetail,
+    }),
+    context,
+  );
+  assertEquals(written[0].spec, "deliveryText");
+  assertEquals(written[0].data.commitMessage, `${subject}\n\n${rationale}`);
+  assertEquals(written[0].data.title, subject);
+  assertEquals(written[0].data.rationale, rationale);
+  assertEquals(written[0].data.evidence, {
+    checkName: "recipe-validation",
+    checkDetail,
+  });
+});
+
 Deno.test("model records the current issue-action contract", () => {
-  assertEquals(model.version, "2026.11.17.2");
+  assertEquals(model.version, "2026.12.06.1");
   assertEquals("preparePullRequestBody" in model.methods, true);
+  assertEquals("composeDeliveryText" in model.methods, true);
 });
 
 Deno.test("commit-check resources accept records from the previous schema", () => {
@@ -99,14 +125,35 @@ Deno.test("an unknown profile is rejected before any check", () => {
   );
 });
 
-Deno.test("packaged workflow commits only after the message check and never forces", async () => {
+Deno.test("packaged workflow composes rationale separately from validation evidence", async () => {
   const text = await Deno.readTextFile(
     new URL("./deliver-change.yaml", import.meta.url),
   );
+  const workflow = parse(text) as {
+    inputs: { properties: Record<string, unknown> };
+  };
+  assertEquals("commitMessage" in workflow.inputs.properties, false);
+  assertEquals("body" in workflow.inputs.properties, false);
+  assertEquals("title" in workflow.inputs.properties, true);
+  assertEquals("rationale" in workflow.inputs.properties, true);
   const at = (needle: string) => text.indexOf(needle);
+  assertEquals(at("name: compose-text") < at("name: prepare-body"), true);
+  assertEquals(at("name: assert-text-contract") < at("name: commit"), true);
   assertEquals(at("name: check-message") < at("name: commit"), true);
   assertEquals(at("name: verify-commit") < at("name: push"), true);
   assertEquals(at("name: assert-scoped") < at("name: plan-pr"), true);
+  assertEquals(text.includes("methodName: composeDeliveryText"), true);
+  assertEquals(text.includes("subject: ${{ inputs.title }}"), true);
+  assertEquals(text.includes("rationale: ${{ inputs.rationale }}"), true);
+  assertEquals(text.includes("checkDetail: ${{ inputs.checkDetail }}"), true);
+  assertEquals(text.includes("message: ${{ inputs.checkDetail }}"), false);
+  assertEquals(
+    text.includes("commitMessage: ${{ inputs.checkDetail }}"),
+    false,
+  );
+  assertEquals(text.includes("inputs.commitMessage"), false);
+  assertEquals(text.includes("inputs.body"), false);
+  assertEquals(text.includes("attributes.evidence.checkDetail"), true);
   assertEquals(text.includes("force: false"), true);
   assertEquals(text.includes("force: true"), false);
 });

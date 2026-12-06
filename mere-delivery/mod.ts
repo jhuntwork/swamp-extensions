@@ -2,6 +2,7 @@
 import { z } from "npm:zod@4.4.3";
 import {
   checkCommit,
+  composeDeliveryText,
   IssueActionSchema,
   parseRawCommit,
   preparePullRequestBody,
@@ -43,6 +44,33 @@ const PullRequestBodyArgs = z.object({
   issue: z.number().int().min(0).default(0),
   issueAction: IssueActionSchema.default("reference"),
 });
+const DeliveryTextArgs = z.object({
+  subject: z.string().min(1).describe(
+    "The durable commit subject and pull-request title.",
+  ),
+  rationale: z.string().default("").describe(
+    "Optional user-facing reason for the change. Keep build/test evidence in checkDetail instead.",
+  ),
+  checkName: z.string().min(1).describe("The validation evidence name."),
+  checkDetail: z.string().min(1).refine(
+    (value) => !/[\r\n]/.test(value),
+    "checkDetail must be one line",
+  ).describe(
+    "Validation evidence recorded with the PR check; never copied into commit or PR text.",
+  ),
+});
+const DeliveryTextSchema = z.object({
+  subject: z.string(),
+  title: z.string(),
+  rationale: z.string(),
+  commitMessage: z.string(),
+  evidence: z.object({
+    checkName: z.string(),
+    checkDetail: z.string(),
+  }),
+  schemaVersion: z.literal(1),
+});
+
 const PullRequestBodySchema = z.object({
   body: z.string(),
   issue: z.number().int().min(0),
@@ -134,7 +162,7 @@ export async function runCheck(
 /** Commit and branch standards enforced as data, one profile per repository. */
 export const model = {
   type: "@jeremy/mere-delivery",
-  version: "2026.11.17.2",
+  version: "2026.12.06.1",
   description:
     "Commit and branch standards for Mere repositories, enforced as data: profiles hold the rules, the check is deterministic.",
   globalArguments: z.object({}),
@@ -166,8 +194,22 @@ export const model = {
     upgradeAttributes: (
       old: Record<string, unknown>,
     ): Record<string, unknown> => old,
+  }, {
+    toVersion: "2026.12.06.1",
+    description:
+      "Compose commit and PR text only from an explicit subject and rationale; keep validation evidence in separate fields.",
+    upgradeAttributes: (
+      old: Record<string, unknown>,
+    ): Record<string, unknown> => old,
   }],
   resources: {
+    deliveryText: {
+      description:
+        "Commit and PR text composed from subject and rationale, with validation evidence kept in separate fields",
+      schema: DeliveryTextSchema,
+      lifetime: "workflow" as const,
+      garbageCollection: 20,
+    },
     pullRequestBody: {
       description:
         "Canonical pull-request body with the requested issue action applied",
@@ -183,6 +225,36 @@ export const model = {
     },
   },
   methods: {
+    composeDeliveryText: {
+      description:
+        "Compose the commit subject, optional rationale and matching PR title/body; carry checkName and checkDetail separately as validation evidence.",
+      arguments: DeliveryTextArgs,
+      execute: async (
+        args: z.infer<typeof DeliveryTextArgs>,
+        ctx: Context,
+      ) => {
+        ctx.logger?.info("Composing delivery text from subject and rationale", {
+          checkName: args.checkName,
+          hasRationale: args.rationale.length > 0,
+        });
+        const text = composeDeliveryText(args);
+        const handle = await ctx.writeResource(
+          "deliveryText",
+          "delivery-text",
+          {
+            ...text,
+            schemaVersion: 1,
+          },
+        );
+        ctx.logger?.info(
+          "Composed delivery text; validation evidence remains separate",
+          {
+            checkName: args.checkName,
+          },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
     preparePullRequestBody: {
       description:
         "Derive the pull-request body from the commit message and require exact equality while applying the explicit issue action",
