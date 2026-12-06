@@ -2,6 +2,7 @@ import { assertEquals, assertThrows } from "jsr:@std/assert@1.0.19";
 import {
   checkCommit,
   commitBody,
+  composeDeliveryText,
   IssueActionSchema,
   parseRawCommit,
   preparePullRequestBody,
@@ -144,6 +145,38 @@ Deno.test("the pull request body must match the commit body", () => {
     "The buffer ownership must be explicit.",
   );
 });
+Deno.test("changing validation evidence cannot change commit or PR text", () => {
+  const intent = {
+    subject: "herdr-core: upgrade to 0.1.23",
+    rationale:
+      "Build a static PIE so hc can run on Linux hosts without matching shared libraries.",
+  };
+  const first = composeDeliveryText({
+    ...intent,
+    checkName: "recipe-validation",
+    checkDetail:
+      "The build completed and readelf found no dynamic dependencies.",
+  });
+  const second = composeDeliveryText({
+    ...intent,
+    checkName: "static-binary-inspection",
+    checkDetail: "A later pipeline reported different verification details.",
+  });
+
+  assertEquals(first.title, second.title);
+  assertEquals(first.commitMessage, second.commitMessage);
+  assertEquals(
+    commitBody(first.commitMessage),
+    commitBody(second.commitMessage),
+  );
+  assertEquals(first.commitMessage.includes(first.evidence.checkDetail), false);
+  assertEquals(first.evidence.checkName === second.evidence.checkName, false);
+  assertEquals(
+    first.evidence.checkDetail === second.evidence.checkDetail,
+    false,
+  );
+});
+
 Deno.test("issue actions require references in the commit body", () => {
   assertEquals(
     preparePullRequestBody(

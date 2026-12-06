@@ -98,6 +98,48 @@ export function commitBody(message: string): string {
   return normalized.slice(firstNewline + 1).replace(/^\n/, "");
 }
 
+export interface DeliveryTextInput {
+  subject: string;
+  rationale: string;
+  checkName: string;
+  checkDetail: string;
+}
+
+export interface DeliveryText {
+  subject: string;
+  title: string;
+  rationale: string;
+  commitMessage: string;
+  evidence: {
+    checkName: string;
+    checkDetail: string;
+  };
+}
+
+/**
+ * Build durable commit/PR text from intent only. Validation evidence travels
+ * separately to the PR check record and cannot affect these fields.
+ */
+export function composeDeliveryText(input: DeliveryTextInput): DeliveryText {
+  const subject = input.subject;
+  if (!subject.trim() || subject !== subject.trim() || /[\r\n]/.test(subject)) {
+    throw new Error(
+      "subject must be a non-empty single line without surrounding whitespace",
+    );
+  }
+  const rationale = input.rationale.replace(/\r\n/g, "\n").trim();
+  return {
+    subject,
+    title: subject,
+    rationale,
+    commitMessage: rationale ? `${subject}\n\n${rationale}` : subject,
+    evidence: {
+      checkName: input.checkName,
+      checkDetail: input.checkDetail,
+    },
+  };
+}
+
 function closingIssueNumbers(body: string): number[] {
   const numbers: number[] = [];
   const pattern = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+#(\d+)\b/gi;

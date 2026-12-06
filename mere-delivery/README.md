@@ -26,8 +26,8 @@ body must match exactly, including an empty body and Markdown formatting. Put
 rationale in the commit body when the change needs it; the pull request receives
 that same body automatically.
 
-Status claims are checked in commit messages because the pipeline reports
-execution evidence better than a commit body. Trailers remain refused.
+Validation status claims are refused in commit text because the pipeline reports
+execution evidence better. Trailers remain refused.
 
 The values come from each repository's own history. Run against the last 286
 non-merge commits of `mere` and 400 of `merelinux`, the profiles flag one `mere`
@@ -51,22 +51,30 @@ pull request body cites the issue.
 
 ## Deliver a change
 
-The pull request body is derived from the commit body and must match it exactly,
-including an empty body. The workflow does not manufacture rationale or rewrite
-Markdown. Write any explanation needed for review in the commit body.
+The workflow takes `title` as both the commit subject and pull-request title,
+and an optional `rationale` for durable user-facing context. It composes the
+commit body and PR description from that rationale. `checkName` and
+`checkDetail` are recorded as validation evidence and are never copied into the
+commit or PR text.
 
 `@jeremy/mere-delivery/deliver-change` takes a worktree that already holds the
 implementation and a baseSha it was cut from:
 
-1. check the message, title and branch against the profile;
-2. derive the pull-request body from the commit message and check exact equality;
-3. commit only `allowedPaths`, unless they have no uncommitted changes, which is
+1. compose the commit subject/body and PR title/body from `title` and
+   `rationale` only;
+2. record `checkName` and `checkDetail` separately as PR validation evidence;
+3. check the message and branch against the profile;
+4. commit only `allowedPaths`, unless they have no uncommitted changes, which is
    the case when an earlier run already made the commit;
-4. read the commit at the branch tip back and check it again, including the
+5. read the commit at the branch tip back and check it again, including the
    author and body rules;
-5. check the branch's diff is non-empty and only touches `allowedPaths`;
-6. push without force;
-7. plan, create and read back the pull request with `@jeremy/github-pr`.
+6. check the branch's diff is non-empty and only touches `allowedPaths`;
+7. push without force;
+8. plan, create and read back the pull request with `@jeremy/github-pr`.
+
+The workflow checks that the prepared message/body follow this contract before
+committing. A regression test varies validation evidence while holding the
+subject and rationale fixed, then asserts the commit and PR text stay identical.
 
 Everything that can refuse a change runs before the push, so a rejected change
 leaves no branch on the remote. Running the workflow again on a branch that
@@ -78,16 +86,15 @@ swamp workflow run @jeremy/mere-delivery/deliver-change \
   --input branch=fix-repo-cache-leak \
   --input baseSha=<40-character commit the branch was cut from> \
   --input 'allowedPaths:json=["src/repo_sources.zig"]' \
-  --input 'commitMessage=Fix a leak in the repo cache' \
   --input 'title=Fix a leak in the repo cache' \
-  --input 'body=' \
+  --input 'rationale=Remove stale entries after a rejected activation.' \
   --input profile=mere \
   --input repository=jhuntwork/mere \
   --input prBinding=mere-pr \
   --input issue=42 \
   --input issueAction=fixes \
   --input checkName=repository-validation \
-  --input 'checkDetail=Format check, tests, and build covered the change.'
+  --input 'checkDetail=Recipe validation and the isolated smoke test covered the change.'
 ```
 
 When `issue` is set, include the issue reference in the commit body. With

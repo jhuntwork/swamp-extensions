@@ -2,7 +2,8 @@ id: 42362d1b-e560-4a49-85dc-11240bcddad7
 autoResume: true
 name: "@jeremy/mere-delivery/deliver-change"
 description: >-
-  Commit a worktree's change, check the message against the repository's
+  Commit a worktree's change using a subject and optional rationale, keep
+  validation evidence separate, check the message against the repository's
   commit profile, push its branch, check the pushed diff is only what was
   expected, then plan, create and read back the pull request through
   @jeremy/github-pr. Never merges: the merge is manual.
@@ -21,14 +22,14 @@ inputs:
       items:
         type: string
       description: The only paths the change may touch
-    commitMessage:
-      type: string
     title:
       type: string
-    body:
+      minLength: 1
+      description: Commit subject and pull-request title; the profile enforces exact equality.
+    rationale:
       type: string
       default: ""
-      description: Optional compatibility input; when provided it must equal the commit body. The workflow derives the pull-request body from commitMessage.
+      description: Optional explanation of why the change matters. Keep validation evidence in checkDetail.
     profile:
       type: string
       enum:
@@ -69,13 +70,12 @@ inputs:
       description: Name of the validation evidence recorded with the change.
     checkDetail:
       type: string
-      description: One line saying what that validation covered.
+      description: Validation evidence recorded with the PR check; never copied into commit or PR text.
   required:
     - worktreePath
     - branch
     - baseSha
     - allowedPaths
-    - commitMessage
     - title
     - profile
     - repository
@@ -85,6 +85,24 @@ inputs:
 jobs:
   - name: prepare
     steps:
+      - name: compose-text
+        description: Build commit and PR text from subject and rationale; keep validation evidence in separate fields.
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-delivery"
+          modelName: ${{ "mere-delivery-policy-" + run.id }}
+          methodName: composeDeliveryText
+          inputs:
+            subject: ${{ inputs.title }}
+            rationale: ${{ inputs.rationale }}
+            checkName: ${{ inputs.checkName }}
+            checkDetail: ${{ inputs.checkDetail }}
+        dataOutputOverrides:
+          - specName: deliveryText
+            lifetime: workflow
+        dependsOn: []
+        weight: 0
+        allowFailure: false
       - name: prepare-body
         description: Derive the pull-request body from the commit message and apply the explicit issue action before validation or push
         task:
@@ -93,14 +111,39 @@ jobs:
           modelName: ${{ "mere-delivery-policy-" + run.id }}
           methodName: preparePullRequestBody
           inputs:
-            body: ${{ inputs.body }}
-            commitMessage: ${{ inputs.commitMessage }}
+            body: ${{ data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.rationale }}
+            commitMessage: ${{ data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.commitMessage }}
             issue: ${{ inputs.issue }}
             issueAction: ${{ inputs.issueAction }}
         dataOutputOverrides:
-          - specName: bodyResult
+          - specName: pullRequestBody
             lifetime: workflow
-        dependsOn: []
+        dependsOn:
+          - step: compose-text
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+      - name: assert-text-contract
+        description: Commit text and PR body are functions of subject and rationale only; checkDetail stays validation evidence.
+        task:
+          type: assert
+          expr: >-
+            data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.subject == inputs.title &&
+            data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.title == inputs.title &&
+            ((data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.rationale == "" && data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.commitMessage == inputs.title) ||
+             (data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.rationale != "" && data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.commitMessage.startsWith(inputs.title) && data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.commitMessage.endsWith(data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.rationale))) &&
+            data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.evidence.checkName == inputs.checkName &&
+            data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.evidence.checkDetail == inputs.checkDetail &&
+            !data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.commitMessage.contains(data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.evidence.checkDetail) &&
+            data.latest("mere-delivery-policy-" + run.id, "prepared-body").attributes.body == data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.rationale &&
+            !data.latest("mere-delivery-policy-" + run.id, "prepared-body").attributes.body.contains(data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.evidence.checkDetail)
+          message: Commit and PR text must match the subject and rationale, with validation evidence kept separate.
+          severity: high
+        dependsOn:
+          - step: prepare-body
+            condition:
+              type: succeeded
         weight: 0
         allowFailure: false
       - name: check-message
@@ -111,15 +154,15 @@ jobs:
           modelName: ${{ "mere-delivery-policy-" + run.id }}
           methodName: checkCommit
           inputs:
-            message: ${{ inputs.commitMessage }}
-            title: ${{ inputs.title }}
+            message: ${{ data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.commitMessage }}
+            title: ${{ data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.title }}
             branch: ${{ inputs.branch }}
             profile: ${{ inputs.profile }}
             prBody: ${{ data.latest("mere-delivery-policy-" + run.id, "prepared-body").attributes.body }}
             issue: ${{ inputs.issue }}
             issueAction: ${{ inputs.issueAction }}
         dependsOn:
-          - step: prepare-body
+          - step: assert-text-contract
             condition:
               type: succeeded
         weight: 0
@@ -168,7 +211,7 @@ jobs:
           methodName: commit
           inputs:
             repoPath: ${{ inputs.worktreePath }}
-            message: ${{ inputs.commitMessage }}
+            message: ${{ data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.commitMessage }}
             paths: ${{ inputs.allowedPaths }}
             addAll: false
         dataOutputOverrides:
@@ -232,7 +275,7 @@ jobs:
           inputs:
             rawCommit: >-
               ${{ data.query('modelName == "mere-deliver-' + run.id + '" && specName == "logResult" && tags.workflowRunId == "' + run.id + '"')[0].attributes.raw }}
-            expectedSubject: ${{ inputs.commitMessage.split("\n")[0] }}
+            expectedSubject: ${{ data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.subject }}
             expectedAuthorEmail: ${{ inputs.expectedAuthorEmail }}
             profile: ${{ inputs.profile }}
             prBody: ${{ data.latest("mere-delivery-policy-" + run.id, "prepared-body").attributes.body }}

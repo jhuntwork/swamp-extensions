@@ -93,14 +93,18 @@ for (const workflow of WORKFLOWS) {
 }
 
 for (const workflow of WORKFLOWS) {
-  Deno.test(`${workflow} derives the PR body from the commit message`, async () => {
+  Deno.test(`${workflow} passes structured rationale and keeps evidence separate`, async () => {
     const text = await Deno.readTextFile(
       new URL(`./${workflow}`, import.meta.url),
     );
     const delivery = text.slice(
       text.indexOf('workflowIdOrName: "@jeremy/mere-delivery/deliver-change"'),
     );
-    assertEquals(delivery.includes("commitMessage:"), true);
+    assertEquals(delivery.includes("title:"), true);
+    assertEquals(delivery.includes("rationale:"), true);
+    assertEquals(delivery.includes("checkDetail:"), true);
+    assertEquals(delivery.includes("commitMessage:"), false);
+    assertEquals(delivery.includes("body:"), false);
     assertEquals(delivery.includes("maintainerContext:"), false);
     assertEquals(delivery.includes("descriptionPolicy:"), false);
   });
