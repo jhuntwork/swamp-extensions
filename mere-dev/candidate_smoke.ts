@@ -19,14 +19,43 @@ const inspected = z.object({
   declarationSha256: sha,
   package: packageName,
 });
-const candidate = z.object({
+const smokeArtifact = z.object({
   workspace: absolute,
   repository: absolute,
   publicKey: absolute,
   archive: absolute,
   archiveSha256: sha,
   versionRelease: z.string(),
-  signingHomeRemoved: z.literal(true),
+});
+const candidate = smokeArtifact.extend({ signingHomeRemoved: z.literal(true) });
+const inspectionArgs = inspected.pick({
+  checkoutPath: true,
+  mereBinaryPath: true,
+  recipe: true,
+});
+const installPlan = z.object({
+  mode: z.enum(["qemu", "shell"]),
+  input: inspected.optional(),
+  built: smokeArtifact.optional(),
+});
+const planArgs = z.object({
+  checkoutPath: absolute,
+  recipe: recipeName,
+  repository: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
+  legacyPackages: z.array(packageName),
+  legacyArgv: z.array(z.string().min(1)),
+  build: z.object({
+    recipe: recipeName,
+    recipePath: absolute,
+    ok: z.literal(true),
+    mereRoot: absolute,
+    mereBinaryPath: absolute.optional(),
+    version: z.string(),
+    release: z.number().int().nonnegative(),
+    outputs: z.array(
+      z.object({ fileName: z.string(), package: packageName, sha256: sha }),
+    ),
+  }),
 });
 
 type Context = {
@@ -177,6 +206,54 @@ async function selectArchive(root: string, name: string) {
   return matches[0];
 }
 
+async function inspectDeclaration(
+  args: z.infer<typeof inspectionArgs>,
+  context: Context,
+) {
+  if (Deno.build.os !== "linux" || Deno.build.arch !== "x86_64") {
+    throw new Error("The declared QEMU smoke test requires Linux x86_64");
+  }
+  const checkoutPath = await Deno.realPath(args.checkoutPath);
+  const recipeDir = await Deno.realPath(
+    join(checkoutPath, "recipes", args.recipe),
+  );
+  if (relative(checkoutPath, recipeDir) !== `recipes/${args.recipe}`) {
+    throw new Error("Recipe directory must be inside the checkout");
+  }
+  const mereBinaryPath = await Deno.realPath(args.mereBinaryPath);
+  if (!(await Deno.stat(mereBinaryPath)).isFile) {
+    throw new Error("Mere path must be a file");
+  }
+  const home = await Deno.makeTempDir({ prefix: "mere-inspect-" });
+  try {
+    await execute(
+      "/usr/bin/python3",
+      [join(checkoutPath, "test/qemu/recipe-smoke"), "validate", recipeDir],
+      home,
+      home,
+      "declaration",
+      30_000,
+      context,
+    );
+    const declaration = join(recipeDir, "smoke.json");
+    const { package: output } = JSON.parse(
+      await Deno.readTextFile(declaration),
+    );
+    return inspected.parse({
+      ...args,
+      checkoutPath,
+      recipeDir,
+      mereBinaryPath,
+      package: output,
+      mereBinarySha256: await digest(mereBinaryPath),
+      recipeSha256: await digest(join(recipeDir, "recipe.kdl")),
+      declarationSha256: await digest(declaration),
+    });
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+}
+
 export const extension = {
   type: "@jeremy/mere-dev",
   resources: {
@@ -189,6 +266,13 @@ export const extension = {
     signedCandidate: {
       description: "Exact archive and signed local repository; no private key",
       schema: candidate,
+      lifetime: "7d",
+      garbageCollection: 5,
+    },
+    installedSmokePlan: {
+      description:
+        "Smoke mode and, for QEMU, the exact already-built archive to test",
+      schema: installPlan,
       lifetime: "7d",
       garbageCollection: 5,
     },
@@ -209,83 +293,172 @@ export const extension = {
     inspectSmokeRecipe: {
       description:
         "Validate a trusted checkout's recipe-local smoke declaration and record its identity.",
-      arguments: inspected.pick({
-        checkoutPath: true,
-        mereBinaryPath: true,
-        recipe: true,
-      }),
+      arguments: inspectionArgs,
       execute: async (
-        args: Pick<
-          z.infer<typeof inspected>,
-          "checkoutPath" | "mereBinaryPath" | "recipe"
-        >,
+        args: z.infer<typeof inspectionArgs>,
         context: Context,
       ) => {
         context.logger?.info("Inspecting smoke declaration for {recipe}", {
           recipe: args.recipe,
         });
-        if (Deno.build.os !== "linux" || Deno.build.arch !== "x86_64") {
-          throw new Error("The candidate runner requires Linux x86_64");
-        }
-        const checkoutPath = await Deno.realPath(args.checkoutPath);
-        const recipeDir = await Deno.realPath(
-          join(checkoutPath, "recipes", args.recipe),
+        const value = await inspectDeclaration(args, context);
+        context.logger?.info(
+          "Validated smoke declaration for {recipe}; candidate output is {package}",
+          {
+            recipe: value.recipe,
+            package: value.package,
+          },
         );
-        if (relative(checkoutPath, recipeDir) !== `recipes/${args.recipe}`) {
-          throw new Error("Recipe directory must be inside the checkout");
+        return {
+          dataHandles: [
+            await context.writeResource(
+              "candidateInputs",
+              "candidate-inputs",
+              value,
+            ),
+          ],
+        };
+      },
+    },
+    planInstalledSmoke: {
+      description:
+        "Select a declared QEMU smoke for an existing build, or require a scoped legacy argv test when no declaration exists.",
+      arguments: planArgs,
+      execute: async (args: z.infer<typeof planArgs>, context: Context) => {
+        const {
+          build,
+          recipe,
+          checkoutPath,
+          repository,
+          legacyArgv,
+          legacyPackages,
+        } = args;
+        context.logger?.info("Selecting installed smoke test for {recipe}", {
+          recipe,
+        });
+        const recipeDir = join(checkoutPath, "recipes", recipe);
+        if (
+          build.recipe !== recipe ||
+          await Deno.realPath(build.recipePath) !==
+            await Deno.realPath(join(recipeDir, "recipe.kdl"))
+        ) {
+          throw new Error(
+            "Smoke test received a build for a different recipe or checkout",
+          );
         }
-        const mereBinaryPath = await Deno.realPath(args.mereBinaryPath);
-        if (!(await Deno.stat(mereBinaryPath)).isFile) {
-          throw new Error("Mere path must be a file");
-        }
-        const home = await Deno.makeTempDir({ prefix: "mere-inspect-" });
+        let declared = false;
         try {
-          await execute(
-            "/usr/bin/python3",
-            [
-              join(checkoutPath, "test/qemu/recipe-smoke"),
-              "validate",
-              recipeDir,
-            ],
-            home,
-            home,
-            "declaration",
-            30_000,
-            context,
-          );
-          const declaration = join(recipeDir, "smoke.json");
-          const { package: output } = JSON.parse(
-            await Deno.readTextFile(declaration),
-          );
-          const value = inspected.parse({
-            ...args,
-            checkoutPath,
-            recipeDir,
-            mereBinaryPath,
-            mereBinarySha256: await digest(mereBinaryPath),
-            package: output,
-            recipeSha256: await digest(join(recipeDir, "recipe.kdl")),
-            declarationSha256: await digest(declaration),
-          });
-          context.logger?.info(
-            "Validated smoke declaration for {recipe}; candidate output is {package}",
-            {
-              recipe: value.recipe,
-              package: value.package,
-            },
-          );
-          return {
-            dataHandles: [
-              await context.writeResource(
-                "candidateInputs",
-                "candidate-inputs",
-                value,
-              ),
-            ],
-          };
-        } finally {
-          await Deno.remove(home, { recursive: true });
+          const entry = await Deno.lstat(join(recipeDir, "smoke.json"));
+          if (!entry.isFile) {
+            throw new Error("smoke.json must be a regular file");
+          }
+          declared = true;
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
         }
+        let plan: z.infer<typeof installPlan>;
+        if (!declared) {
+          if (
+            !legacyPackages.some((pkg) =>
+              build.outputs.some((out) => out.package === pkg)
+            )
+          ) {
+            throw new Error(
+              "No smoke.json declared; a legacy smoke test must install at least one output of this build",
+            );
+          }
+          if (
+            !legacyArgv.length ||
+            ["true", ":", "echo", "test", "["].includes(basename(legacyArgv[0]))
+          ) {
+            throw new Error(
+              "No smoke.json declared; supply a meaningful legacy smokeArgv",
+            );
+          }
+          plan = { mode: "shell" };
+        } else {
+          if (!build.mereBinaryPath) {
+            throw new Error(
+              "Build record has no Mere binary path; rebuild with the current mere-dev version",
+            );
+          }
+          const input = await inspectDeclaration({
+            checkoutPath,
+            recipe,
+            mereBinaryPath: build.mereBinaryPath,
+          }, context);
+          const outputs = build.outputs.filter((out) =>
+            out.package === input.package
+          );
+          if (outputs.length !== 1) {
+            throw new Error(
+              `Smoke declaration must name exactly one built output; found ${outputs.length} for ${input.package}`,
+            );
+          }
+          const versionRelease = `${build.version}-${build.release}`;
+          const prefix = `${input.package}-${versionRelease}-x86_64-`;
+          const output = outputs[0];
+          if (
+            !output.fileName.startsWith(prefix) ||
+            !/^[0-9a-f]{64}\.pkg\.tar\.zst$/.test(
+              output.fileName.slice(prefix.length),
+            )
+          ) {
+            throw new Error(
+              "Declared smoke test requires an x86_64 candidate archive",
+            );
+          }
+          const repositoryPath = join(
+            build.mereRoot,
+            "mere",
+            "dev",
+            "repo",
+            repository,
+          );
+          const archive = join(repositoryPath, "packages", output.fileName);
+          if (await digest(archive) !== output.sha256) {
+            throw new Error(
+              "Imported archive does not match the recorded build SHA-256",
+            );
+          }
+          const home = Deno.env.get("HOME");
+          if (!home) {
+            throw new Error(
+              "HOME is required to locate the build's public Mere key",
+            );
+          }
+          const publicKey = join(home, ".mere", "keys", "mere.pub");
+          if (!(await Deno.stat(publicKey)).isFile) {
+            throw new Error(
+              "The build's Mere public signing key must be a file",
+            );
+          }
+          plan = {
+            mode: "qemu",
+            input,
+            built: {
+              workspace: await workspace(),
+              repository: repositoryPath,
+              publicKey,
+              archive,
+              archiveSha256: output.sha256,
+              versionRelease,
+            },
+          };
+        }
+        context.logger?.info("Selected {mode} smoke test for {recipe}", {
+          mode: plan.mode,
+          recipe,
+        });
+        return {
+          dataHandles: [
+            await context.writeResource(
+              "installedSmokePlan",
+              "installed-smoke-plan",
+              plan,
+            ),
+          ],
+        };
       },
     },
     buildSignedCandidate: {
@@ -401,13 +574,13 @@ export const extension = {
         "Run the recipe-local offline QEMU probe against the recorded signed archive.",
       arguments: z.object({
         input: inspected,
-        built: candidate,
+        built: smokeArtifact,
         dependenciesPath: z.union([z.literal(""), absolute]),
       }),
       execute: async (
         { input, built, dependenciesPath }: {
           input: z.infer<typeof inspected>;
-          built: z.infer<typeof candidate>;
+          built: z.infer<typeof smokeArtifact>;
           dependenciesPath: string;
         },
         context: Context,

@@ -60,6 +60,52 @@ Deno.test("merelinux-change passes the checkout and recipe identifier separately
   }
 });
 
+for (const filename of ["recipe-bump.yaml", "merelinux-change.yaml"]) {
+  Deno.test(`${filename} tests this run's single imported build before delivery`, async () => {
+    const workflow = parse(
+      await Deno.readTextFile(new URL(`./${filename}`, import.meta.url)),
+    ) as {
+      inputs: { required: string[] };
+      jobs: {
+        steps: {
+          name: string;
+          dependsOn?: { step: string }[];
+          task: {
+            methodName?: string;
+            workflowIdOrName?: string;
+            inputs: Record<string, string>;
+          };
+        }[];
+      }[];
+    };
+    const steps = workflow.jobs.flatMap((job) => job.steps);
+    assertEquals(
+      steps.filter((step) => step.task.methodName === "build").length,
+      1,
+    );
+    assertEquals(workflow.inputs.required.includes("smokeArgv"), false);
+    const smoke = steps.find((step) =>
+      step.name === "smoke-installed-packages"
+    )!;
+    assertEquals(
+      smoke.task.workflowIdOrName,
+      "@jeremy/mere-dev/recipe-installed-smoke",
+    );
+    assertEquals(smoke.dependsOn?.[0].step, "import-outputs");
+    assertEquals(
+      smoke.task.inputs.build.includes('specName == "build-result"'),
+      true,
+    );
+    assertEquals(smoke.task.inputs.build.includes("tags.workflowRunId"), true);
+    assertEquals(
+      smoke.task.inputs.dependenciesPath,
+      "${{ inputs.smokeDependenciesPath }}",
+    );
+    const delivery = steps.findIndex((step) => step.name === "deliver-change");
+    assertEquals(delivery > steps.indexOf(smoke), true);
+  });
+}
+
 const WORKFLOWS = [
   "merelinux-change.yaml",
   "recipe-bump.yaml",

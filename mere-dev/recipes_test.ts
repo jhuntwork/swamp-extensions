@@ -300,16 +300,27 @@ Deno.test("recipe-bump and recipe-rebuild check their bindings before touching a
     }
   }
   const bump = await workflow("recipe-bump.yaml");
-  assertEquals(bump.includes('type: "@jeremy/mere-shell"'), true);
+  assertEquals(
+    bump.includes('type: "@jeremy/mere-shell"'),
+    false,
+    "QEMU mode must not require a shell binding",
+  );
   assertEquals(bump.includes('type: "@jeremy/mere-dev/source"'), true);
 });
 
-Deno.test("recipe-bump refuses a smoke test that cannot fail or does not cover the recipe", async () => {
+Deno.test("recipe-bump delegates installed smoke without requiring legacy args for a declared test", async () => {
   const text = await workflow("recipe-bump.yaml");
-  const at = (needle: string) => text.indexOf(needle);
-  assertEquals(at("name: assert-meaningful-smoke") < at("name: scan"), true);
-  assertEquals(at("name: assert-smoke-covers-recipe") < at("name: plan"), true);
-  assertEquals(text.includes('["true", ":", "echo", "test", "["]'), true);
+  assertEquals(
+    text.includes(
+      'workflowIdOrName: "@jeremy/mere-dev/recipe-installed-smoke"',
+    ),
+    true,
+  );
+  assertEquals(
+    text.includes("legacyPackages: ${{ inputs.smokePackages }}"),
+    true,
+  );
+  assertEquals(text.includes("legacyArgv: ${{ inputs.smokeArgv }}"), true);
 });
 
 Deno.test("recipe-rebuild names its branch after the new release, so a later rebuild never reuses it", async () => {

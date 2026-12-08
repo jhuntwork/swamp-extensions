@@ -79,19 +79,23 @@ Deno.test("packaged MereLinux workflow preserves the recipe delivery boundaries"
       "methodName: validate",
       "methodName: build",
       "methodName: importOutputs",
-      "methodName: run",
-      "workdir: /",
+      'workflowIdOrName: "@jeremy/mere-dev/recipe-installed-smoke"',
       'workflowIdOrName: "@jeremy/mere-delivery/deliver-change"',
       "rationale: ${{ inputs.rationale }}",
       "title: ${{ inputs.title }}",
-      "checkDetail: The recipe validated, built, imported, installed, and passed its exact-argv smoke check.",
+      "checkDetail: The recipe validated, built, imported, and passed its installed-package smoke test.",
       "profile: merelinux",
       "repository: jhuntwork/merelinux",
     ]
   ) {
     assertStringIncludes(workflow, required);
   }
-  assertEquals(workflow.includes("workdir: ${{ inputs.worktreePath }}"), false);
+  const smoke = await Deno.readTextFile(
+    new URL("./recipe-installed-smoke.yaml", import.meta.url),
+  );
+  assertStringIncludes(smoke, "methodName: run");
+  assertStringIncludes(smoke, "workdir: /");
+  assertEquals(smoke.includes("workdir: ${{ inputs.worktreePath }}"), false);
   // Committing and publishing belong to mere-delivery; this workflow must not.
   assertEquals(workflow.includes("methodName: commit"), false);
   assertEquals(workflow.includes("methodName: push"), false);

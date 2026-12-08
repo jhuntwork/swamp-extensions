@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@jeremy/mere-dev"
-version: "2026.12.08.1"
+version: "2026.12.08.2"
 description: >
   Everything for MereLinux recipes: scan the tree and look up upstream
   versions, bump or rebuild a recipe, and validate, build, and import it with
@@ -21,6 +21,7 @@ workflows:
   - merelinux-change.yaml
   - recipe-scan.yaml
   - recipe-candidate-smoke.yaml
+  - recipe-installed-smoke.yaml
   - recipe-bump.yaml
   - recipe-rebuild.yaml
 vaults: []
