@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { basename, join, relative } from "node:path";
 import { z } from "npm:zod@4.1.12";
+import { runCommand } from "./lib/runner.ts";
 
 const absolute = z.string().startsWith("/");
 const sha = z.string().regex(/^[0-9a-f]{64}$/);
@@ -30,6 +31,7 @@ const candidate = z.object({
 
 type Context = {
   signal?: AbortSignal;
+  logger?: { info(message: string, values: Record<string, unknown>): void };
   writeResource(
     spec: string,
     name: string,
@@ -59,28 +61,6 @@ async function sameInputs(input: z.infer<typeof inspected>) {
   }
 }
 
-function signal(context: Context, milliseconds: number): AbortSignal {
-  const timeout = AbortSignal.timeout(milliseconds);
-  return context.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
-}
-
-async function tail(path: string): Promise<string> {
-  using file = await Deno.open(path);
-  const { size } = await file.stat();
-  await file.seek(Math.max(0, size - 4096), Deno.SeekMode.Start);
-  const data = new Uint8Array(Math.min(size, 4096));
-  const sizeRead = await file.read(data);
-  return new TextDecoder().decode(data.subarray(0, sizeRead ?? 0)).trim();
-}
-
-function closeLog(file: Deno.FsFile) {
-  try {
-    file.close();
-  } catch (error) {
-    if (!(error instanceof Deno.errors.BadResource)) throw error;
-  }
-}
-
 async function execute(
   command: string,
   args: string[],
@@ -90,53 +70,35 @@ async function execute(
   timeoutMs: number,
   context: Context,
 ): Promise<void> {
-  const stdout = join(logs, `${step}.stdout.log`);
-  const stderr = join(logs, `${step}.stderr.log`);
-  const stdoutFile = await Deno.open(stdout, {
-    write: true,
-    create: true,
-    truncate: true,
-    mode: 0o600,
+  const result = await runCommand(command, args, {
+    cwd: home,
+    clearEnv: true,
+    isolatedProcessGroup: true,
+    env: {
+      PATH,
+      HOME: home,
+      LC_ALL: "C",
+      QEMU_DISK_SIZE: "768M",
+      QEMU_TIMEOUT: "180",
+    },
+    logPaths: {
+      stdout: join(logs, `${step}.stdout.log`),
+      stderr: join(logs, `${step}.stderr.log`),
+    },
+    maxOutputBytes: 4096,
+    timeoutMs,
+    signal: context.signal,
+  }).catch((error: unknown) => {
+    throw new Error(
+      `${step} interrupted or could not run (logs: ${logs}): ${String(error)}`,
+      { cause: error },
+    );
   });
-  const stderrFile = await Deno.open(stderr, {
-    write: true,
-    create: true,
-    truncate: true,
-    mode: 0o600,
-  });
-  const runSignal = signal(context, timeoutMs);
-  try {
-    const child = new Deno.Command(command, {
-      args,
-      cwd: home,
-      clearEnv: true,
-      env: {
-        PATH,
-        HOME: home,
-        LC_ALL: "C",
-        QEMU_DISK_SIZE: "768M",
-        QEMU_TIMEOUT: "180",
-      },
-      stdin: "null",
-      stdout: "piped",
-      stderr: "piped",
-      signal: runSignal,
-    }).spawn();
-    const [status] = await Promise.all([
-      child.status,
-      child.stdout.pipeTo(stdoutFile.writable),
-      child.stderr.pipeTo(stderrFile.writable),
-    ]);
-    if (!status.success || runSignal.aborted) {
-      const excerpt = (await tail(stderr)) || (await tail(stdout));
-      throw new Error(
-        `${step} failed (exit ${status.code}; logs: ${logs}): ${excerpt}`,
-      );
-    }
-  } finally {
-    // pipeTo closes its output on completion. These closes also cover a failed spawn.
-    closeLog(stdoutFile);
-    closeLog(stderrFile);
+  if (result.exitCode !== 0) {
+    const excerpt = result.stderr.trim() || result.stdout.trim();
+    throw new Error(
+      `${step} failed (exit ${result.exitCode}; logs: ${logs}): ${excerpt}`,
+    );
   }
 }
 
@@ -259,6 +221,9 @@ export const extension = {
         >,
         context: Context,
       ) => {
+        context.logger?.info("Inspecting smoke declaration for {recipe}", {
+          recipe: args.recipe,
+        });
         if (Deno.build.os !== "linux" || Deno.build.arch !== "x86_64") {
           throw new Error("The candidate runner requires Linux x86_64");
         }
@@ -302,6 +267,13 @@ export const extension = {
             recipeSha256: await digest(join(recipeDir, "recipe.kdl")),
             declarationSha256: await digest(declaration),
           });
+          context.logger?.info(
+            "Validated smoke declaration for {recipe}; candidate output is {package}",
+            {
+              recipe: value.recipe,
+              package: value.package,
+            },
+          );
           return {
             dataHandles: [
               await context.writeResource(
@@ -330,6 +302,10 @@ export const extension = {
         },
         context: Context,
       ) => {
+        context.logger?.info(
+          "Building {recipe} with a disposable signing key",
+          { recipe: input.recipe },
+        );
         await sameInputs(input);
         const dir = await workspace();
         const root = join(dir, "root");
@@ -402,6 +378,14 @@ export const extension = {
             await discardBuildRoot(root);
           }
         }
+        context.logger?.info(
+          "Signed candidate {package} {version}; removed the private signing home and build root",
+          {
+            package: input.package,
+            version: result.versionRelease,
+            archiveSha256: result.archiveSha256,
+          },
+        );
         return {
           dataHandles: [
             await context.writeResource("signedCandidate", "signed-candidate", {
@@ -428,6 +412,11 @@ export const extension = {
         },
         context: Context,
       ) => {
+        context.logger?.info("Testing {package} {version} in offline QEMU", {
+          package: input.package,
+          version: built.versionRelease,
+          archiveSha256: built.archiveSha256,
+        });
         await sameInputs(input);
         if (await digest(built.archive) !== built.archiveSha256) {
           throw new Error("Candidate archive changed after build");
@@ -494,6 +483,11 @@ export const extension = {
             ...evidence,
           },
         );
+        context.logger?.info("Candidate smoke result for {package}: {status}", {
+          package: input.package,
+          status: failure === undefined ? "passed" : "failed",
+          resultsPath,
+        });
         if (failure !== undefined) throw failure;
         return { dataHandles: [handle] };
       },

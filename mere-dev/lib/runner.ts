@@ -16,6 +16,9 @@ export async function runCommand(
     signal?: AbortSignal;
     cwd?: string;
     env?: Record<string, string>;
+    clearEnv?: boolean;
+    isolatedProcessGroup?: boolean;
+    logPaths?: { stdout: string; stderr: string };
     timeoutMs?: number;
     maxOutputBytes?: number;
   } = {},
@@ -34,17 +37,48 @@ export async function runCommand(
   ]);
   signal.throwIfAborted();
   const start = performance.now();
-  // Mere is a local CLI; direct argv execution avoids shell interpolation.
+  const grouped = options.isolatedProcessGroup === true;
+  if (grouped && Deno.build.os !== "linux") {
+    throw new Error("An isolated command process group requires Linux");
+  }
+  const logOptions = { write: true, create: true, truncate: true, mode: 0o600 };
+  using stdoutLog = options.logPaths
+    ? await Deno.open(options.logPaths.stdout, logOptions)
+    : undefined;
+  using stderrLog = options.logPaths
+    ? await Deno.open(options.logPaths.stderr, logOptions)
+    : undefined;
+  signal.throwIfAborted();
+  // Mere and its smoke runner are local tools, invoked with direct argv.
   // swamp-quality-ignore deno-command
-  const child = new Deno.Command(command, {
-    args,
+  const child = new Deno.Command(grouped ? "/usr/bin/setsid" : command, {
+    args: grouped ? ["--", command, ...args] : args,
     cwd: options.cwd,
     env: options.env,
+    clearEnv: options.clearEnv,
     stdin: "null",
     stdout: "piped",
     stderr: "piped",
   }).spawn();
+  let abortRequested = false;
+  let directChildExited = false;
+  const statusPromise = child.status.then((status) => {
+    directChildExited = true;
+    return status;
+  });
   const abort = () => {
+    if (abortRequested) return;
+    abortRequested = true;
+    if (grouped) {
+      try {
+        Deno.kill(-child.pid, "SIGKILL");
+        return;
+      } catch (error) {
+        // Cancellation can arrive before setsid has established the group.
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    }
+    if (directChildExited) return;
     try {
       child.kill("SIGKILL");
     } catch (error) {
@@ -53,7 +87,10 @@ export async function runCommand(
   };
   signal.addEventListener("abort", abort, { once: true });
   if (signal.aborted) abort();
-  async function capture(stream: ReadableStream<Uint8Array>) {
+  async function capture(
+    stream: ReadableStream<Uint8Array>,
+    log?: Deno.FsFile,
+  ) {
     const reader = stream.getReader();
     let tail = new Uint8Array(0);
     let total = 0;
@@ -62,6 +99,16 @@ export async function runCommand(
         const { value, done } = await reader.read();
         if (done) break;
         total += value.length;
+        if (log) {
+          let written = 0;
+          while (written < value.length) {
+            const count = await log.write(value.subarray(written));
+            if (count === 0) {
+              throw new Error("Could not make progress writing command log");
+            }
+            written += count;
+          }
+        }
         const kept = value.subarray(Math.max(0, value.length - limit));
         const previous = tail.subarray(
           Math.max(0, tail.length - (limit - kept.length)),
@@ -76,12 +123,13 @@ export async function runCommand(
     }
     return { text: new TextDecoder().decode(tail), total };
   }
+  const pending = [
+    statusPromise,
+    capture(child.stdout, stdoutLog),
+    capture(child.stderr, stderrLog),
+  ] as const;
   try {
-    const [status, stdout, stderr] = await Promise.all([
-      child.status,
-      capture(child.stdout),
-      capture(child.stderr),
-    ]);
+    const [status, stdout, stderr] = await Promise.all(pending);
     signal.throwIfAborted();
     return {
       exitCode: status.code,
@@ -92,6 +140,12 @@ export async function runCommand(
       truncated: stdout.total > limit || stderr.total > limit,
       durationMs: performance.now() - start,
     };
+  } catch (error) {
+    // A log write can fail while the process is still running. Stop and reap
+    // it before the caller removes the temporary home or build root.
+    abort();
+    await Promise.allSettled(pending);
+    throw error;
   } finally {
     signal.removeEventListener("abort", abort);
   }

@@ -125,7 +125,13 @@ async function checkCleanup(dir: string): Promise<string> {
 Deno.test("candidate build retains exact archive and public key but discards build and signing roots", async () => {
   await withMereFixture("ok", async (dir, input) => {
     let saved: Record<string, unknown> | undefined;
+    const progress: Record<string, unknown>[] = [];
     await methods.buildSignedCandidate.execute({ input, timeoutMinutes: 1 }, {
+      logger: {
+        info: (_message, values) => {
+          progress.push(values);
+        },
+      },
       writeResource: (_spec, _name, attributes) => {
         saved = attributes as Record<string, unknown>;
         return Promise.resolve({ name: "signed-candidate" });
@@ -134,6 +140,10 @@ Deno.test("candidate build retains exact archive and public key but discards bui
     const root = await checkCleanup(dir);
     assert(saved);
     assertEquals(saved.signingHomeRemoved, true);
+    assertEquals(progress, [
+      { recipe: "extra/htop" },
+      { package: "htop", version: "1.0-1", archiveSha256: saved.archiveSha256 },
+    ]);
     assertEquals(saved.repository, join(root, "repository"));
     assertEquals(saved.versionRelease, "1.0-1");
     assertEquals(
