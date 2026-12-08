@@ -64,6 +64,77 @@ Deno.test("runner cancels a live child after it reports readiness", async () => 
   }
 });
 
+Deno.test("runner streams complete logs without inheriting a cleared environment", async () => {
+  const dir = await Deno.makeTempDir();
+  const name = "MERE_RUNNER_FIXTURE_TOKEN";
+  const before = Deno.env.get(name);
+  Deno.env.set(name, "not-for-the-child");
+  try {
+    const logPaths = { stdout: `${dir}/stdout`, stderr: `${dir}/stderr` };
+    const result = await runCommand(Deno.execPath(), [
+      "eval",
+      `if (Deno.env.has(${
+        JSON.stringify(name)
+      })) Deno.exit(9); console.log("abc".repeat(100)); console.error("err");`,
+    ], { clearEnv: true, logPaths, maxOutputBytes: 8 });
+    assertEquals(result.exitCode, 0);
+    assertEquals(result.stdout, ("abc".repeat(100) + "\n").slice(-8));
+    assertEquals(
+      await Deno.readTextFile(logPaths.stdout),
+      "abc".repeat(100) + "\n",
+    );
+    assertEquals(await Deno.readTextFile(logPaths.stderr), "err\n");
+  } finally {
+    if (before === undefined) Deno.env.delete(name);
+    else Deno.env.set(name, before);
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test({
+  name: "runner cancels descendants in the isolated process group",
+  ignore: Deno.build.os !== "linux",
+  fn: async () => {
+    const directory = await Deno.makeTempDir();
+    const ready = `${directory}/ready`;
+    const marker = `${directory}/descendant-survived`;
+    const controller = new AbortController();
+    const pending = runCommand("/bin/sh", [
+      "-c",
+      '(sleep 3; touch "$1") & : > "$2"; wait',
+      "group-fixture",
+      marker,
+      ready,
+    ], {
+      isolatedProcessGroup: true,
+      signal: controller.signal,
+      timeoutMs: 6_000,
+    });
+    try {
+      for (let attempt = 0;; attempt++) {
+        try {
+          await Deno.stat(ready);
+          break;
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound) || attempt >= 100) {
+            throw error;
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      controller.abort(new Error("cancel process group"));
+      await assertRejects(() => pending, Error, "cancel process group");
+      // The descendant holds the output pipes. With leader-only cancellation,
+      // it finishes and writes the marker before runCommand can return.
+      await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound, "");
+    } finally {
+      controller.abort();
+      await pending.catch(() => {});
+      await Deno.remove(directory, { recursive: true });
+    }
+  },
+});
+
 Deno.test("runChecked throws on nonzero exit and returns on zero", async () => {
   await assertRejects(
     () =>

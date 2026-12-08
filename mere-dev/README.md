@@ -144,8 +144,11 @@ log, and resolved profile. Local evidence lives under
 `.swamp/mere-dev/candidate-smoke/` and is not removed when the records expire.
 
 This workflow does not use the host's Mere signing key, publish packages, or
-open a pull request. Its processes receive a restricted environment, not a
-sandbox for untrusted PR code. It is intended for maintainer-selected checkouts.
+open a pull request. It uses the shared Mere command runner with fixed argv, a
+cleared environment, and `setsid` from util-linux on the host. Cancellation and
+timeouts stop the command's process group before cleanup. This is not a sandbox
+for untrusted PR code, and abruptly killing Swamp itself can leave temporary
+directories. Use it on maintainer-selected checkouts.
 
 ## Bumping and rebuilding
 
