@@ -1,0 +1,169 @@
+id: b0eea2da-e3c5-4bd8-a2fb-f0609e681d61
+name: "@jeremy/mere-evidence-delivery/recipe-attested-delivery"
+description: Commit a reviewed recipe change locally, build and test that exact tree once, publish signed evidence, then open the PR. Never publishes packages.
+inputs:
+  properties:
+    checkoutPath: { type: string }
+    recipe: {
+      type: string,
+      pattern: "^[a-z0-9][a-z0-9._+-]*/[a-z0-9][a-z0-9._+-]*$",
+    }
+    branch: { type: string, pattern: "^[a-z0-9][a-z0-9._-]*$" }
+    baseSha: { type: string, pattern: "^[0-9a-f]{40}$" }
+    allowedPaths: { type: array, minItems: 1, items: { type: string } }
+    title: { type: string, minLength: 1 }
+    rationale: { type: string, default: "" }
+    mereBinaryPath: { type: string }
+    cosignBinary: { type: string }
+    signerBinding: { type: string }
+    prBinding: { type: string, default: merelinux-pr }
+    expectedAuthorEmail: { type: string, default: "" }
+    buildTimeoutMinutes: {
+      type: integer,
+      minimum: 1,
+      maximum: 240,
+      default: 60,
+    }
+  required: [
+    checkoutPath,
+    recipe,
+    branch,
+    baseSha,
+    allowedPaths,
+    title,
+    mereBinaryPath,
+    cosignBinary,
+    signerBinding,
+  ]
+tags: {}
+jobs:
+  - name: candidate
+    steps:
+      - name: inspect-branch
+        task:
+          type: model_method
+          modelType: "@swamp/git"
+          modelName: ${{ "mere-attested-git-" + run.id }}
+          methodName: branch
+          inputs:
+            repoPath: ${{ inputs.checkoutPath }}
+            list: true
+      - name: inspect-status
+        dependsOn:
+          - step: inspect-branch
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@swamp/git"
+          modelName: ${{ "mere-attested-git-" + run.id }}
+          methodName: status
+          inputs:
+            repoPath: ${{ inputs.checkoutPath }}
+      - name: assert-scope
+        dependsOn:
+          - step: inspect-status
+            condition: { type: succeeded }
+        task:
+          type: assert
+          expr: >-
+            inputs.branch != "main" &&
+            data.latest("mere-attested-git-" + run.id, "branch-list").attributes.current == inputs.branch &&
+            inputs.allowedPaths.exists(p, p == "recipes/" + inputs.recipe + "/recipe.kdl") &&
+            inputs.allowedPaths.all(p, !p.startsWith("recipes/") || p.startsWith("recipes/" + inputs.recipe + "/")) &&
+            data.latest("mere-attested-git-" + run.id, "status").attributes.entries.all(entry, inputs.allowedPaths.exists(p, p == entry.path))
+          message: Use a non-main worktree with only allowed changes for the selected recipe.
+          severity: high
+      - name: compose
+        dependsOn:
+          - step: assert-scope
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-delivery"
+          modelName: ${{ "mere-attested-text-" + run.id }}
+          methodName: composeDeliveryText
+          inputs:
+            subject: ${{ inputs.title }}
+            rationale: ${{ inputs.rationale }}
+            checkName: recipe-lifecycle-evidence
+            checkDetail: Recorded in the signed lifecycle statement for the PR tree.
+      - name: commit-local
+        dependsOn:
+          - step: compose
+            condition: { type: succeeded }
+        guard: ${{ data.latest("mere-attested-git-" + run.id, "status").attributes.clean }}
+        task:
+          type: model_method
+          modelType: "@swamp/git"
+          modelName: ${{ "mere-attested-git-" + run.id }}
+          methodName: commit
+          inputs:
+            repoPath: ${{ inputs.checkoutPath }}
+            message: ${{ data.latest("mere-attested-text-" + run.id, "delivery-text").attributes.commitMessage }}
+            paths: ${{ inputs.allowedPaths }}
+            addAll: false
+      - name: validate-once
+        dependsOn:
+          - step: compose
+            condition: { type: succeeded }
+          - step: commit-local
+            condition:
+              type: or
+              conditions: [{ type: succeeded }, { type: skipped }]
+        task:
+          type: workflow
+          workflowIdOrName: "@jeremy/mere-dev/recipe-candidate-validation"
+          inputs:
+            checkoutPath: ${{ inputs.checkoutPath }}
+            recipe: ${{ inputs.recipe }}
+            mereBinaryPath: ${{ inputs.mereBinaryPath }}
+            signerBinding: ${{ inputs.signerBinding }}
+            buildTimeoutMinutes: ${{ inputs.buildTimeoutMinutes }}
+      - name: publish-proof
+        dependsOn:
+          - step: validate-once
+            condition: { type: succeeded }
+        task:
+          type: workflow
+          workflowIdOrName: "@jeremy/mere-evidence-delivery/recipe-evidence-publish"
+          inputs:
+            checkoutPath: ${{ inputs.checkoutPath }}
+            recipe: ${{ inputs.recipe }}
+            statement: ${{ steps["validate-once"].outputs.statement.path }}
+            bundle: ${{ steps["validate-once"].outputs.statement.bundlePath }}
+            cosignBinary: ${{ inputs.cosignBinary }}
+      - name: check-head
+        dependsOn:
+          - step: publish-proof
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-proof-head-" + run.id }}
+          methodName: checkEvidenceHead
+          inputs:
+            checkoutPath: ${{ inputs.checkoutPath }}
+            branch: ${{ inputs.branch }}
+            head: ${{ steps["publish-proof"].outputs.stage.head }}
+            tree: ${{ steps["publish-proof"].outputs.stage.tree }}
+      - name: deliver
+        dependsOn:
+          - step: check-head
+            condition: { type: succeeded }
+        task:
+          type: workflow
+          workflowIdOrName: "@jeremy/mere-delivery/deliver-change"
+          inputs:
+            worktreePath: ${{ inputs.checkoutPath }}
+            branch: ${{ inputs.branch }}
+            baseSha: ${{ inputs.baseSha }}
+            allowedPaths: ${{ inputs.allowedPaths }}
+            title: ${{ inputs.title }}
+            rationale: ${{ inputs.rationale }}
+            profile: merelinux
+            repository: jhuntwork/merelinux
+            prBinding: ${{ inputs.prBinding }}
+            expectedAuthorEmail: ${{ inputs.expectedAuthorEmail }}
+            checkName: recipe-lifecycle-evidence
+            checkDetail: ${{ "Signed evidence published at " + steps["publish-proof"].outputs.stage.ref }}
+version: 1

@@ -1,0 +1,379 @@
+import { join } from "node:path";
+import { z } from "npm:zod@4.1.12";
+
+const repository = "jhuntwork/merelinux";
+const oid = z.string().regex(/^[0-9a-f]{40}$/);
+const recipeName = z.string().regex(
+  /^[a-z0-9][a-z0-9._+-]*\/[a-z0-9][a-z0-9._+-]*$/,
+);
+const absolute = z.string().startsWith("/");
+const transport = z.object({
+  path: absolute,
+  ref: z.string(),
+  head: oid,
+  tree: oid,
+  alreadyPublished: z.boolean(),
+});
+const remoteUrl = `https://github.com/${repository}.git`;
+type Context = {
+  signal?: AbortSignal;
+  repoDir: string;
+  logger: { info(message: string, fields: Record<string, unknown>): void };
+  writeResource(spec: string, name: string, value: unknown): Promise<unknown>;
+};
+
+/** Fixed local Git and verifier commands. Never interpret their arguments as shell source. */
+async function command(
+  executable: string,
+  args: string[],
+  ctx: Context,
+): Promise<string> {
+  const timeout = AbortSignal.timeout(45_000);
+  // swamp-quality-ignore deno-command
+  const result = await new Deno.Command(executable, {
+    args,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+    signal: ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout,
+    clearEnv: true,
+    env: {
+      PATH: "/usr/local/bin:/usr/bin:/bin",
+      LC_ALL: "C",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    },
+  }).output();
+  if (!result.success) {
+    throw new Error(
+      `${executable} failed: ${
+        new TextDecoder().decode(result.stderr).slice(-4000).trim()
+      }`,
+    );
+  }
+  return new TextDecoder().decode(result.stdout);
+}
+
+async function cleanHead(path: string, ctx: Context) {
+  if (
+    await command("/usr/bin/git", [
+      "-C",
+      path,
+      "status",
+      "--porcelain=v1",
+      "--untracked-files=all",
+      "--ignored=matching",
+    ], ctx)
+  ) {
+    throw new Error("Evidence must describe a clean committed checkout");
+  }
+  const [head, tree] = (await command(
+    "/usr/bin/git",
+    ["-C", path, "log", "-1", "--format=%H%n%T"],
+    ctx,
+  )).trim().split("\n");
+  return { head: oid.parse(head), tree: oid.parse(tree) };
+}
+
+/** The ref is transport only; the caller must verify the signature and scope first. */
+export function reference(tree: string, recipe: string): string {
+  return `refs/attestations/${oid.parse(tree)}/${
+    recipeName.parse(recipe)
+  }/x86_64`;
+}
+
+// Limit before reading verifier inputs, which arrive from a signed producer.
+async function boundedCopy(source: string, destination: string) {
+  using file = await Deno.open(source);
+  const stat = await file.stat();
+  if (!stat.isFile || stat.size < 1 || stat.size > 65536) {
+    throw new Error("Expected a regular evidence file of at most 64 KiB");
+  }
+  const buffer = new Uint8Array(65537);
+  let count = 0;
+  while (count < buffer.length) {
+    const n = await file.read(buffer.subarray(count));
+    if (n === null) break;
+    count += n;
+  }
+  if (!count || count >= buffer.length) {
+    throw new Error("Evidence size changed or exceeds the limit");
+  }
+  await Deno.writeFile(destination, buffer.subarray(0, count), {
+    createNew: true,
+    mode: 0o600,
+  });
+}
+
+async function remoteMatches(
+  path: string,
+  ref: string,
+  ctx: Context,
+): Promise<boolean> {
+  const git = (args: string[]) =>
+    command("/usr/bin/git", ["-C", path, ...args], ctx);
+  if (!(await git(["ls-remote", remoteUrl, ref])).trim()) return false;
+  await git(["fetch", "--no-tags", "--depth=1", remoteUrl, ref]);
+  for (const file of ["statement.json", "bundle.json"]) {
+    const object = `FETCH_HEAD:${file}`;
+    const length = Number((await git(["cat-file", "-s", object])).trim());
+    if (
+      !Number.isSafeInteger(length) || length < 1 || length > 65536 ||
+      await git(["show", object]) !== await Deno.readTextFile(join(path, file))
+    ) {
+      throw new Error(
+        "Evidence ref already has different contents; refusing to replace it",
+      );
+    }
+  }
+  return true;
+}
+
+/** Extend Mere development with policy-verified evidence transport and head checks. */
+export const extension = {
+  type: "@jeremy/mere-dev",
+  resources: {
+    evidenceTransport: {
+      description: "Verified detached Git transport and exact checked head",
+      schema: transport,
+      lifetime: "7d",
+      garbageCollection: 5,
+    },
+    evidenceHead: {
+      description: "Clean head matches the one selected for the attestation",
+      schema: transport.pick({ head: true, tree: true }),
+      lifetime: "7d",
+      garbageCollection: 5,
+    },
+  },
+  methods: [{
+    stageEvidenceTransport: {
+      description:
+        "Verify a detached recipe proof with protected-base policy and stage its two files in a private Git repository",
+      arguments: z.object({
+        checkoutPath: absolute,
+        recipe: recipeName,
+        statement: absolute,
+        bundle: absolute,
+        cosignBinary: absolute,
+      }),
+      execute: async (
+        { checkoutPath, recipe, statement, bundle, cosignBinary }: {
+          checkoutPath: string;
+          recipe: string;
+          statement: string;
+          bundle: string;
+          cosignBinary: string;
+        },
+        ctx: Context,
+      ) => {
+        ctx.logger.info("Staging signed evidence for {recipe}", { recipe });
+        const identity = await cleanHead(checkoutPath, ctx);
+        const origin = (await command("/usr/bin/git", [
+          "-C",
+          checkoutPath,
+          "remote",
+          "get-url",
+          "origin",
+        ], ctx)).trim();
+        if (
+          ![
+            remoteUrl,
+            `https://github.com/${repository}`,
+            `git@github.com:${repository}.git`,
+          ].includes(origin)
+        ) {
+          throw new Error(
+            "Expected a checkout of the canonical Mere Linux origin",
+          );
+        }
+        const parent = join(ctx.repoDir, ".swamp", "mere-evidence-delivery");
+        await Deno.mkdir(parent, { recursive: true, mode: 0o700 });
+        const path = await Deno.makeTempDir({
+          dir: parent,
+          prefix: "evidence-",
+        });
+        const policyDir = await Deno.makeTempDir({
+          prefix: "mere-proof-policy-",
+        });
+        let kept = false;
+        try {
+          const git = (args: string[]) =>
+            command("/usr/bin/git", ["-C", checkoutPath, ...args], ctx);
+          // The delivery workflow fetches origin before calling this method.
+          // Use its protected main objects, never a verifier from the PR tree.
+          const policyRef = oid.parse(
+            (await git(["rev-parse", "refs/remotes/origin/main"])).trim(),
+          );
+          const liveMain =
+            (await git(["ls-remote", remoteUrl, "refs/heads/main"])).trim();
+          if (liveMain !== `${policyRef}\trefs/heads/main`) {
+            throw new Error(
+              "Local policy does not match canonical main; fetch and retry",
+            );
+          }
+          for (
+            const [source, dest] of [
+              ["test/verify-recipe-attestation.py", "verify.py"],
+              ["test/recipe-attestation-policy/policy.json", "policy.json"],
+              [
+                "test/recipe-attestation-policy/maintainer.pub",
+                "maintainer.pub",
+              ],
+            ]
+          ) {
+            await Deno.writeTextFile(
+              join(policyDir, dest),
+              await git(["show", `${policyRef}:${source}`]),
+            );
+          }
+          const policy = z.object({
+            repository: z.literal(repository),
+            architecture: z.literal("x86_64"),
+            workflow: z.string().min(1),
+            workflowSha256: z.string().regex(/^[0-9a-f]{64}$/),
+          }).parse(
+            JSON.parse(await Deno.readTextFile(join(policyDir, "policy.json"))),
+          );
+          const smokePath = `recipes/${recipe}/smoke.json`;
+          const packageAt = async (rev: string) => {
+            const entry = await git(["ls-tree", rev, "--", smokePath]);
+            if (!entry) return undefined;
+            if (!/^100(?:644|755) blob /.test(entry)) {
+              throw new Error(`Expected a regular ${smokePath}`);
+            }
+            return z.string().regex(/^[a-z0-9][a-z0-9._+-]*$/).parse(
+              JSON.parse(await git(["show", `${rev}:${smokePath}`])).package,
+            );
+          };
+          const basePackage = await packageAt(policyRef);
+          const headPackage = await packageAt(identity.head);
+          if (basePackage && basePackage !== headPackage) {
+            throw new Error(
+              "The protected base smoke requirement cannot be removed or redirected",
+            );
+          }
+          const record = join(path, "statement.json");
+          const signature = join(path, "bundle.json");
+          await boundedCopy(statement, record);
+          await boundedCopy(bundle, signature);
+          await command("/usr/bin/python3", [
+            join(policyDir, "verify.py"),
+            "--cosign",
+            cosignBinary,
+            "--public-key",
+            join(policyDir, "maintainer.pub"),
+            "--statement",
+            record,
+            "--bundle",
+            signature,
+            "--repository",
+            policy.repository,
+            "--tree",
+            identity.tree,
+            "--recipe",
+            recipe,
+            "--arch",
+            policy.architecture,
+            "--workflow",
+            policy.workflow,
+            "--workflow-sha256",
+            policy.workflowSha256,
+            ...(headPackage
+              ? ["--smoke-package", headPackage]
+              : ["--no-smoke-required"]),
+          ], ctx);
+          await command("/usr/bin/git", [
+            "init",
+            "--quiet",
+            "-b",
+            "evidence",
+            path,
+          ], ctx);
+          const ref = reference(identity.tree, recipe);
+          const alreadyPublished = await remoteMatches(path, ref, ctx);
+          const handle = await ctx.writeResource(
+            "evidenceTransport",
+            "evidence-transport",
+            { path, ref, ...identity, alreadyPublished },
+          );
+          kept = true;
+          ctx.logger.info("Verified evidence for {head}; staged {ref}", {
+            head: identity.head,
+            ref,
+          });
+          return { dataHandles: [handle] };
+        } finally {
+          await Deno.remove(policyDir, { recursive: true });
+          if (!kept) await Deno.remove(path, { recursive: true });
+        }
+      },
+    },
+    confirmEvidencePublished: {
+      description:
+        "Require the remote ref to contain the exact staged statement and bundle before notification or delivery",
+      arguments: z.object({ staged: transport, recipe: recipeName }),
+      execute: async (
+        { staged, recipe }: {
+          staged: z.infer<typeof transport>;
+          recipe: string;
+        },
+        ctx: Context,
+      ) => {
+        if (
+          staged.ref !== reference(staged.tree, recipe) ||
+          !await remoteMatches(staged.path, staged.ref, ctx)
+        ) {
+          throw new Error("Expected published evidence at the canonical ref");
+        }
+        ctx.logger.info("Confirmed remote attestation {ref}", {
+          ref: staged.ref,
+        });
+        return { dataHandles: [] };
+      },
+    },
+    checkEvidenceHead: {
+      description:
+        "Refuse delivery if the clean checkout differs from the checked commit and tree",
+      arguments: z.object({
+        checkoutPath: absolute,
+        head: oid,
+        tree: oid,
+        branch: z.string().regex(/^[a-z0-9][a-z0-9._-]*$/),
+      }),
+      execute: async (
+        args: {
+          checkoutPath: string;
+          head: string;
+          tree: string;
+          branch: string;
+        },
+        ctx: Context,
+      ) => {
+        const actual = await cleanHead(args.checkoutPath, ctx);
+        const branch = (await command("/usr/bin/git", [
+          "-C",
+          args.checkoutPath,
+          "branch",
+          "--show-current",
+        ], ctx)).trim();
+        if (
+          actual.head !== args.head || actual.tree !== args.tree ||
+          branch !== args.branch
+        ) {
+          throw new Error(
+            "Delivery checkout no longer matches the attested head and branch",
+          );
+        }
+        ctx.logger.info("Delivery checkout still matches {head}", {
+          head: actual.head,
+        });
+        return {
+          dataHandles: [
+            await ctx.writeResource("evidenceHead", "evidence-head", actual),
+          ],
+        };
+      },
+    },
+  }],
+};

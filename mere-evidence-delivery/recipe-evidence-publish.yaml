@@ -1,0 +1,98 @@
+id: 783d2f3d-7799-4617-b2e4-65f634616962
+name: "@jeremy/mere-evidence-delivery/recipe-evidence-publish"
+description: Publish a verified signed proof without a rebuild. Optionally notify GitHub for an existing PR.
+inputs:
+  properties:
+    checkoutPath: { type: string }
+    recipe: { type: string }
+    statement: { type: string }
+    bundle: { type: string }
+    cosignBinary: { type: string }
+    prBinding: { type: string, default: merelinux-pr }
+    pullRequest: { type: integer, minimum: 0, maximum: 9999999999, default: 0 }
+  required: [checkoutPath, recipe, statement, bundle, cosignBinary]
+tags: {}
+jobs:
+  - name: evidence
+    steps:
+      - name: fetch-policy
+        task:
+          type: model_method
+          modelType: "@swamp/git"
+          modelName: ${{ "mere-proof-fetch-" + run.id }}
+          methodName: fetch
+          inputs:
+            repoPath: ${{ inputs.checkoutPath }}
+            remote: origin
+      - name: stage
+        dependsOn:
+          - step: fetch-policy
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-proof-stage-" + run.id }}
+          methodName: stageEvidenceTransport
+          inputs:
+            checkoutPath: ${{ inputs.checkoutPath }}
+            recipe: ${{ inputs.recipe }}
+            statement: ${{ inputs.statement }}
+            bundle: ${{ inputs.bundle }}
+            cosignBinary: ${{ inputs.cosignBinary }}
+      - name: commit-proof
+        dependsOn:
+          - step: stage
+            condition: { type: succeeded }
+        guard: ${{ data.latest("mere-proof-stage-" + run.id, "evidence-transport").attributes.alreadyPublished }}
+        task:
+          type: model_method
+          modelType: "@swamp/git"
+          modelName: ${{ "mere-proof-git-" + run.id }}
+          methodName: commit
+          inputs:
+            repoPath: ${{ data.latest("mere-proof-stage-" + run.id, "evidence-transport").attributes.path }}
+            message: Record signed recipe lifecycle evidence
+            paths: [statement.json, bundle.json]
+            addAll: false
+      - name: publish-ref
+        dependsOn:
+          - step: commit-proof
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@swamp/git"
+          modelName: ${{ "mere-proof-git-" + run.id }}
+          methodName: push
+          inputs:
+            repoPath: ${{ data.latest("mere-proof-stage-" + run.id, "evidence-transport").attributes.path }}
+            remote: https://github.com/jhuntwork/merelinux.git
+            branch: ${{ "HEAD:" + data.latest("mere-proof-stage-" + run.id, "evidence-transport").attributes.ref }}
+      - name: confirm-ref
+        dependsOn:
+          - step: stage
+            condition: { type: succeeded }
+          - step: publish-ref
+            condition:
+              type: or
+              conditions: [{ type: succeeded }, { type: skipped }]
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-proof-stage-" + run.id }}
+          methodName: confirmEvidencePublished
+          inputs:
+            staged: ${{ data.latest("mere-proof-stage-" + run.id, "evidence-transport").attributes }}
+            recipe: ${{ inputs.recipe }}
+      - name: notify
+        dependsOn:
+          - step: confirm-ref
+            condition: { type: succeeded }
+        guard: ${{ inputs.pullRequest == 0 }}
+        task:
+          type: behavior
+          behavior: ${{ inputs.prBinding }}
+          methodName: notifyRecipeEvidence
+          inputs:
+            pullRequest: ${{ inputs.pullRequest }}
+            head: ${{ data.latest("mere-proof-stage-" + run.id, "evidence-transport").attributes.head }}
+version: 1
