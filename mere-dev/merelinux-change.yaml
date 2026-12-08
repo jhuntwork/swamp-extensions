@@ -4,8 +4,7 @@ description: >-
   Proposal-led delivery workflow for a MereLinux recipe change. It creates an
   isolated clone from main, suspends for scoped implementation and review,
   validates and builds one recipe, imports its outputs into a dedicated local
-  repository, installs the requested package set into an isolated profile for
-  an exact-argv smoke test, then hands the change to
+  repository, smoke-tests the installed candidate, then hands the change to
   @jeremy/mere-delivery/deliver-change to check the commit, push it, and publish
   a review pull request.
 version: 1
@@ -58,20 +57,24 @@ inputs:
       maximum: 240
       default: 60
       description: Minutes before the build is stopped. Large recipes such as firefox need more than the default.
+    smokeDependenciesPath:
+      type: string
+      default: ""
+      description: Optional signed public dependency snapshot for a declared QEMU smoke test.
     packages:
       type: array
-      minItems: 1
+      default: []
       items:
         type: string
         minLength: 1
-      description: Exact package set installed in the isolated smoke profile.
+      description: Legacy smoke packages, required only when the recipe has no smoke.json.
     smokeArgv:
       type: array
-      minItems: 1
+      default: []
       items:
         type: string
         minLength: 1
-      description: Exact argv executed in the installed package profile; no shell interpretation is used.
+      description: Legacy smoke argv when no smoke.json exists; no shell interpretation is used.
     devModel:
       type: string
       minLength: 1
@@ -81,7 +84,7 @@ inputs:
       type: string
       minLength: 1
       default: merelinux-recipe-smoke
-      description: '@jeremy/mere-shell binding sharing the dev model Mere root.'
+      description: '@jeremy/mere-shell binding sharing the dev root, used only without smoke.json.'
     rationale:
       type: string
       default: ""
@@ -136,8 +139,6 @@ inputs:
     - acceptanceCriteria
     - allowedPaths
     - recipePath
-    - packages
-    - smokeArgv
     - title
 jobs:
   - name: prepare
@@ -264,32 +265,21 @@ jobs:
             condition:
               type: succeeded
         task:
-          type: model_method
-          modelIdOrName: ${{ inputs.shellModel }}
-          methodName: run
+          type: workflow
+          workflowIdOrName: "@jeremy/mere-dev/recipe-installed-smoke"
           inputs:
-            packages: ${{ inputs.packages }}
-            argv: ${{ inputs.smokeArgv }}
-            workdir: /
-      - name: assert-smoke-succeeded
-        dependsOn:
-          - step: smoke-installed-packages
-            condition:
-              type: succeeded
-        task:
-          type: assert
-          expr: >-
-            data.query('modelName == "' + inputs.shellModel + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.success == true &&
-            data.query('modelName == "' + inputs.shellModel + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.exitCode == 0 &&
-            data.query('modelName == "' + inputs.shellModel + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.packages == inputs.packages &&
-            data.query('modelName == "' + inputs.shellModel + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.argv == inputs.smokeArgv &&
-            data.query('modelName == "' + inputs.shellModel + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.mereRoot == data.query('modelName == "' + inputs.devModel + '" && specName == "validation-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.mereRoot &&
-            data.query('modelName == "' + inputs.shellModel + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.mereVersion == data.query('modelName == "' + inputs.devModel + '" && specName == "validation-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.mereVersion
-          message: The smoke command failed, or the validation and smoke bindings did not use the same isolated Mere root and version.
-          severity: high
+            checkoutPath: ${{ inputs.worktreePath }}
+            recipe: ${{ inputs.recipePath.split("/")[1] + "/" + inputs.recipePath.split("/")[2] }}
+            build: >-
+              ${{ data.query('modelName == "' + inputs.devModel + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes }}
+            repository: ${{ inputs.repository }}
+            dependenciesPath: ${{ inputs.smokeDependenciesPath }}
+            shellBinding: ${{ inputs.shellModel }}
+            legacyPackages: ${{ inputs.packages }}
+            legacyArgv: ${{ inputs.smokeArgv }}
       - name: inspect-candidate-status
         dependsOn:
-          - step: assert-smoke-succeeded
+          - step: smoke-installed-packages
             condition:
               type: succeeded
         task:
@@ -324,4 +314,4 @@ jobs:
             issue: ${{ inputs.issue }}
             issueAction: ${{ inputs.issueAction }}
             checkName: recipe-validation
-            checkDetail: The recipe validated, built, imported, installed, and passed its exact-argv smoke check.
+            checkDetail: The recipe validated, built, imported, and passed its installed-package smoke test.

@@ -4,8 +4,8 @@ name: "@jeremy/mere-dev/recipe-bump"
 description: >-
   Bump one merelinux recipe: decide the target version, download and hash its
   sources, edit the recipe in a per-run worktree, validate and build it with
-  mere, import the outputs into an isolated local repository, run an exact
-  argv smoke test through `@jeremy/mere-shell`, write the PR text from data,
+  mere, import the outputs into an isolated local repository, smoke-test the
+  installed candidate, write the PR text from data,
   then hand the change to @jeremy/mere-delivery/deliver-change.
   No model calls. Defaults to the newest stable release in the recipe's
   current series; pass version to move to another.
@@ -32,7 +32,7 @@ inputs:
     shellBinding:
       type: string
       default: merelinux-recipe-smoke
-      description: "@jeremy/mere-shell behavior sharing the dev behavior's Mere root"
+      description: "@jeremy/mere-shell behavior sharing the dev root, used only without smoke.json"
     prBinding:
       type: string
       default: merelinux-pr
@@ -66,32 +66,34 @@ inputs:
       default: local
       pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
       description: Isolated Mere development repository receiving build outputs
+    smokeDependenciesPath:
+      type: string
+      default: ""
+      description: Optional signed public dependency snapshot for a declared QEMU smoke test.
     smokePackages:
       type: array
-      minItems: 1
+      default: []
       items:
         type: string
         minLength: 1
       description: >-
-        Exact package names installed for the smoke test. Include at least one
+        Legacy fallback when no smoke.json exists. Include at least one
         package this recipe builds, and whatever the command needs to run: the
         profile has no shell or tools unless you list them. For core/inih:
         ["inih-dev", "busybox", "pkgconf"].
     smokeArgv:
       type: array
-      minItems: 1
+      default: []
       items:
         type: string
         minLength: 1
       description: >-
-        Exact argv run in the installed profile; no shell is used. It must be
+        Legacy argv fallback when no smoke.json exists; no shell is used. It must be
         able to fail if the package is broken. A command that always succeeds
         (true, :, echo, test) is refused. A good check reads the version back:
         ["pkg-config", "--modversion", "inih"] prints the bumped version.
   required:
     - recipe
-    - smokePackages
-    - smokeArgv
 jobs:
   - name: prepare
     steps:
@@ -109,25 +111,11 @@ jobs:
                 type: "@jeremy/mere-dev/source"
               - name: ${{ inputs.devBinding }}
                 type: "@jeremy/mere-dev"
-              - name: ${{ inputs.shellBinding }}
-                type: "@jeremy/mere-shell"
               - name: ${{ inputs.prBinding }}
                 type: "@jeremy/github-pr"
         dependsOn: []
         weight: 0
         allowFailure: false
-      - name: assert-meaningful-smoke
-        description: Refuse a smoke test that cannot fail
-        dependsOn:
-          - step: check-bindings
-            condition:
-              type: succeeded
-        task:
-          type: assert
-          expr: >-
-            !["true", ":", "echo", "test", "["].exists(c, c == inputs.smokeArgv[0])
-          message: smokeArgv must run something that can fail if the package is broken; true, :, echo, and test always succeed.
-          severity: high
       - name: scan
         description: Update the checkout and parse the tree
         task:
@@ -135,23 +123,11 @@ jobs:
           behavior: ${{ inputs.recipeBinding }}
           methodName: scan
         dependsOn:
-          - step: assert-meaningful-smoke
+          - step: check-bindings
             condition:
               type: succeeded
         weight: 0
         allowFailure: false
-      - name: assert-smoke-covers-recipe
-        description: The smoke test must install a package this recipe builds
-        dependsOn:
-          - step: scan
-            condition:
-              type: succeeded
-        task:
-          type: assert
-          expr: >-
-            data.latest(inputs.recipeBinding, "recipe-" + inputs.recipe.split("/")[0] + "-" + inputs.recipe.split("/")[1]).attributes.packages.exists(built, inputs.smokePackages.exists(p, p == built.name))
-          message: smokePackages must include at least one package this recipe builds, otherwise the smoke test does not exercise the bump.
-          severity: high
       - name: plan
         description: Pick the target version and hash its sources
         task:
@@ -163,7 +139,7 @@ jobs:
             recipe: ${{ inputs.recipe }}
             version: ${{ inputs.version }}
         dependsOn:
-          - step: assert-smoke-covers-recipe
+          - step: scan
             condition:
               type: succeeded
         weight: 0
@@ -280,15 +256,20 @@ jobs:
         weight: 0
         allowFailure: false
       - name: smoke-installed-packages
-        description: Run exact argv in the imported package profile
+        description: Test the imported candidate with its declaration, or the legacy argv fallback.
         task:
-          type: behavior
-          behavior: ${{ inputs.shellBinding }}
-          methodName: run
+          type: workflow
+          workflowIdOrName: "@jeremy/mere-dev/recipe-installed-smoke"
           inputs:
-            packages: ${{ inputs.smokePackages }}
-            argv: ${{ inputs.smokeArgv }}
-            workdir: /
+            checkoutPath: ${{ data.latest(inputs.recipeBinding, "workspace").attributes.worktreePath }}
+            recipe: ${{ inputs.recipe }}
+            build: >-
+              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes }}
+            repository: ${{ inputs.repository }}
+            dependenciesPath: ${{ inputs.smokeDependenciesPath }}
+            shellBinding: ${{ inputs.shellBinding }}
+            legacyPackages: ${{ inputs.smokePackages }}
+            legacyArgv: ${{ inputs.smokeArgv }}
         dependsOn:
           - step: import-outputs
             condition:
@@ -365,7 +346,7 @@ jobs:
             prBinding: ${{ inputs.prBinding }}
             expectedAuthorEmail: ${{ inputs.expectedAuthorEmail }}
             checkName: recipe-validation
-            checkDetail: The recipe validated and built in an isolated mere root.
+            checkDetail: The recipe validated, built, imported, and passed its installed-package smoke test.
         dependsOn: []
         weight: 0
         allowFailure: false

@@ -12,7 +12,8 @@ Everything for working on MereLinux recipes. One extension, three behaviors:
 `merelinux-change` hand implementation-ready changes to `@jeremy/mere-delivery`.
 `recipe-candidate-smoke` tests a signed release candidate without delivering it.
 
-`@jeremy/mere-shell` runs the delivery workflows' installed-package smoke tests.
+The delivery workflows prefer a recipe's installed-package QEMU smoke declaration.
+`@jeremy/mere-shell` is the fallback for recipes without a declaration.
 `mere dev build`
 manages its own namespace, so building inside `mere shell` would nest namespaces
 and conflict; that is why the build commands here run `mere` directly.
@@ -155,19 +156,31 @@ directories. Use it on maintainer-selected checkouts.
 `recipe-bump` picks the target version (the newest in the recipe's current
 series unless you pass `version`), downloads and hashes the new sources, edits
 the recipe in a per-run worktree, validates, builds, imports the outputs into an
-isolated repository, runs an exact-argv smoke test in `@jeremy/mere-shell`,
-pauses for review notes, writes the pull-request text from recorded data, and
-calls
-`@jeremy/mere-delivery/deliver-change`. Create a `@jeremy/mere-dev` binding
-(`merelinux-recipe-validation`), an `@jeremy/mere-shell` binding
-(`merelinux-recipe-smoke`) that shares its root and version, and a
+isolated repository, tests the installed candidate, pauses for review notes,
+then hands the change to `@jeremy/mere-delivery/deliver-change`. Create a
+`@jeremy/mere-dev` binding (`merelinux-recipe-validation`) and a
 `@jeremy/github-pr` binding (`merelinux-pr`).
+
+`recipe-bump` and `merelinux-change` call `recipe-installed-smoke` with the
+build record from the current run. If `smoke.json` is present, QEMU tests the
+imported archive matching that build's SHA-256, without rebuilding it. The
+QEMU check requires Linux x86_64 and a static Mere binary; use
+`smokeDependenciesPath` for recipes that need an offline dependency snapshot.
+A missing dependency or invalid declaration fails the check rather than
+falling back to another test.
+
+Without `smoke.json`, supply the legacy package list and exact argv and bind
+`@jeremy/mere-shell` to the same Mere root and version. The package list must
+include an output of the current build. `recipe-bump` calls that list
+`smokePackages`; `merelinux-change` calls it `packages`. Both use `smokeArgv`.
+For example, a smoke test of a development package can check its pkg-config
+metadata:
 
 ```sh
 swamp workflow run @jeremy/mere-dev/recipe-bump \
   --input recipe=core/inih \
-  --input 'smokePackages:json=["inih"]' \
-  --input 'smokeArgv:json=["true"]'
+  --input 'smokePackages:json=["inih-dev","pkgconf"]' \
+  --input 'smokeArgv:json=["pkg-config","--modversion","inih"]'
 ```
 
 After the smoke test, `recipe-bump` suspends at `approve-review-notes`. Whoever

@@ -1,0 +1,98 @@
+id: cb76bf2e-0985-4707-8e43-004689a0b0f8
+name: "@jeremy/mere-dev/recipe-installed-smoke"
+description: Test an already-built and imported recipe. Prefer its smoke.json in offline QEMU; otherwise require a scoped legacy argv smoke test.
+inputs:
+  properties:
+    checkoutPath: { type: string }
+    recipe: { type: string }
+    build:
+      type: object
+      description: The calling workflow's build-result attributes.
+      properties:
+        mereRoot: { type: string }
+        mereVersion: { type: string }
+      additionalProperties: true
+    repository: { type: string, default: local }
+    dependenciesPath:
+      type: string
+      default: ""
+      description: Optional signed public dependency mirror for QEMU.
+    shellBinding: { type: string, default: merelinux-recipe-smoke }
+    legacyPackages: { type: array, items: { type: string }, default: [] }
+    legacyArgv: { type: array, items: { type: string }, default: [] }
+  required: [checkoutPath, recipe, build]
+tags: {}
+jobs:
+  - name: smoke
+    steps:
+      - name: select-test
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-installed-smoke-" + run.id }}
+          methodName: planInstalledSmoke
+          inputs:
+            checkoutPath: ${{ inputs.checkoutPath }}
+            recipe: ${{ inputs.recipe }}
+            build: ${{ inputs.build }}
+            repository: ${{ inputs.repository }}
+            legacyPackages: ${{ inputs.legacyPackages }}
+            legacyArgv: ${{ inputs.legacyArgv }}
+      - name: declared-qemu-smoke
+        dependsOn:
+          - step: select-test
+            condition: { type: succeeded }
+        guard: ${{ data.latest("mere-installed-smoke-" + run.id, "installed-smoke-plan").attributes.mode != "qemu" }}
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-installed-smoke-" + run.id }}
+          methodName: smokeSignedCandidate
+          inputs:
+            input: ${{ data.latest("mere-installed-smoke-" + run.id, "installed-smoke-plan").attributes.input }}
+            built: ${{ data.latest("mere-installed-smoke-" + run.id, "installed-smoke-plan").attributes.built }}
+            dependenciesPath: ${{ inputs.dependenciesPath }}
+      - name: check-legacy-binding
+        dependsOn:
+          - step: select-test
+            condition: { type: succeeded }
+        guard: ${{ data.latest("mere-installed-smoke-" + run.id, "installed-smoke-plan").attributes.mode != "shell" }}
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev/recipes"
+          modelName: ${{ "mere-smoke-bindings-" + run.id }}
+          methodName: checkBindings
+          inputs:
+            bindings:
+              - name: ${{ inputs.shellBinding }}
+                type: "@jeremy/mere-shell"
+      - name: legacy-shell-smoke
+        dependsOn:
+          - step: check-legacy-binding
+            condition: { type: succeeded }
+        guard: ${{ data.latest("mere-installed-smoke-" + run.id, "installed-smoke-plan").attributes.mode != "shell" }}
+        task:
+          type: behavior
+          behavior: ${{ inputs.shellBinding }}
+          methodName: run
+          inputs:
+            packages: ${{ inputs.legacyPackages }}
+            argv: ${{ inputs.legacyArgv }}
+            workdir: /
+      - name: assert-legacy-smoke
+        dependsOn:
+          - step: legacy-shell-smoke
+            condition: { type: succeeded }
+        guard: ${{ data.latest("mere-installed-smoke-" + run.id, "installed-smoke-plan").attributes.mode != "shell" }}
+        task:
+          type: assert
+          expr: >-
+            data.query('modelName == "' + inputs.shellBinding + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.success == true &&
+            data.query('modelName == "' + inputs.shellBinding + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.exitCode == 0 &&
+            data.query('modelName == "' + inputs.shellBinding + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.packages == inputs.legacyPackages &&
+            data.query('modelName == "' + inputs.shellBinding + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.argv == inputs.legacyArgv &&
+            data.query('modelName == "' + inputs.shellBinding + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.mereRoot == inputs.build.mereRoot &&
+            data.query('modelName == "' + inputs.shellBinding + '" && specName == "result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.mereVersion == inputs.build.mereVersion
+          message: The legacy smoke command failed or its result does not match the tested build and argv.
+          severity: high
+version: 1

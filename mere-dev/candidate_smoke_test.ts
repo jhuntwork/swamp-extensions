@@ -177,6 +177,123 @@ for (
   });
 }
 
+Deno.test("installed smoke requires a scoped legacy test only when no declaration exists", async () => {
+  await withMereFixture("ok", async (dir, input) => {
+    await Deno.remove(join(input.recipeDir, "smoke.json"));
+    const args = {
+      checkoutPath: dir,
+      recipe: input.recipe,
+      repository: "local",
+      legacyPackages: ["htop"],
+      legacyArgv: ["/usr/bin/htop", "--version"],
+      build: {
+        recipe: input.recipe,
+        recipePath: join(input.recipeDir, "recipe.kdl"),
+        ok: true as const,
+        mereRoot: dir,
+        version: "1.0",
+        release: 1,
+        outputs: [{
+          package: "htop",
+          fileName: "unused-in-legacy",
+          sha256: "a".repeat(64),
+        }],
+      },
+    };
+    const context = {
+      writeResource: (_spec: string, _name: string, value: unknown) =>
+        Promise.resolve(value),
+    };
+    const result = await methods.planInstalledSmoke.execute(args, context);
+    assertEquals(result.dataHandles, [{ mode: "shell" }]);
+    await assertRejects(
+      () =>
+        methods.planInstalledSmoke.execute({
+          ...args,
+          legacyPackages: ["unrelated"],
+        }, context),
+      Error,
+      "one output",
+    );
+    await assertRejects(
+      () =>
+        methods.planInstalledSmoke.execute({
+          ...args,
+          legacyArgv: ["/usr/bin/true"],
+        }, context),
+      Error,
+      "meaningful",
+    );
+  });
+});
+
+Deno.test("installed QEMU smoke uses the recorded imported archive, not another build", async () => {
+  await withMereFixture("ok", async (dir, input) => {
+    const oldHome = Deno.env.get("HOME");
+    Deno.env.set("HOME", dir);
+    try {
+      const testDir = join(dir, "test", "qemu");
+      await Deno.mkdir(testDir, { recursive: true });
+      await Deno.writeTextFile(
+        join(testDir, "recipe-smoke"),
+        'import sys\nassert sys.argv[1] == "validate"\n',
+      );
+      const repository = join(dir, "mere", "dev", "repo", "local");
+      await Deno.mkdir(join(repository, "packages"), { recursive: true });
+      const fileName = `htop-1.0-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`;
+      const archive = join(repository, "packages", fileName);
+      await Deno.writeTextFile(archive, payload);
+      await Deno.mkdir(join(dir, ".mere", "keys"), { recursive: true });
+      await Deno.writeTextFile(
+        join(dir, ".mere", "keys", "mere.pub"),
+        publicKey,
+      );
+      const args = {
+        checkoutPath: dir,
+        recipe: input.recipe,
+        repository: "local",
+        legacyPackages: [],
+        legacyArgv: [],
+        build: {
+          recipe: input.recipe,
+          recipePath: join(input.recipeDir, "recipe.kdl"),
+          ok: true as const,
+          mereRoot: dir,
+          mereBinaryPath: input.mereBinaryPath,
+          version: "1.0",
+          release: 1,
+          outputs: [{
+            package: "htop",
+            fileName,
+            sha256: sha256(await Deno.readFile(archive)),
+          }],
+        },
+      };
+      const context = {
+        writeResource: (_spec: string, _name: string, value: unknown) =>
+          Promise.resolve(value),
+      };
+      const result = await methods.planInstalledSmoke.execute(args, context);
+      const planned = result.dataHandles[0] as {
+        mode: string;
+        built: { archive: string; archiveSha256: string };
+      };
+      assertEquals(planned.mode, "qemu");
+      assertEquals(planned.built.archive, archive);
+      assertEquals(planned.built.archiveSha256, args.build.outputs[0].sha256);
+      await Deno.writeTextFile(archive, "substituted archive");
+      await assertRejects(
+        () => methods.planInstalledSmoke.execute(args, context),
+        Error,
+        "does not match the recorded build SHA-256",
+      );
+    } finally {
+      if (oldHome === undefined) Deno.env.delete("HOME");
+      else Deno.env.set("HOME", oldHome);
+    }
+  });
+});
+
 Deno.test("candidate workflow sends the signed build record directly to smoke without delivery", async () => {
   const workflow = parse(
     await Deno.readTextFile(
