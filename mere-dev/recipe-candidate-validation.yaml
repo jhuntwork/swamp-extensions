@@ -1,0 +1,137 @@
+id: 52e6ef58-ece4-4113-b0d5-4ff513a62839
+name: "@jeremy/mere-dev/recipe-candidate-validation"
+description: Validate and build a committed recipe, run its declared smoke test if present, and sign the recorded lifecycle evidence. Never delivers or publishes packages.
+inputs:
+  properties:
+    checkoutPath: { type: string }
+    recipe: { type: string }
+    mereBinaryPath: { type: string }
+    signerBinding:
+      type: string
+      description: Local @dataverket/cosign/signer binding with a dedicated attestation key.
+    buildTimeoutMinutes: {
+      type: integer,
+      minimum: 1,
+      maximum: 240,
+      default: 60,
+    }
+  required: [checkoutPath, recipe, mereBinaryPath, signerBinding]
+tags: {}
+jobs:
+  - name: candidate
+    steps:
+      - name: source
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-evidence-" + run.id }}
+          methodName: inspectLifecycleSource
+          inputs:
+            checkoutPath: ${{ inputs.checkoutPath }}
+            recipe: ${{ inputs.recipe }}
+            mereBinaryPath: ${{ inputs.mereBinaryPath }}
+      - name: validate
+        dependsOn:
+          - step: source
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-evidence-" + run.id }}
+          methodName: validate
+          inputs:
+            checkoutPath: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.checkoutPath }}
+            recipe: ${{ inputs.recipe }}
+            mereBinaryPath: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.mereBinaryPath }}
+            mereRoot: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.workspace + "/root" }}
+      - name: build
+        dependsOn:
+          - step: validate
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-evidence-" + run.id }}
+          methodName: build
+          inputs:
+            checkoutPath: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.checkoutPath }}
+            recipe: ${{ inputs.recipe }}
+            mereBinaryPath: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.mereBinaryPath }}
+            mereRoot: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.workspace + "/root" }}
+            noCache: true
+            timeoutMinutes: ${{ inputs.buildTimeoutMinutes }}
+      - name: import
+        dependsOn:
+          - step: build
+            condition: { type: succeeded }
+        guard: ${{ !data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.hasSmoke }}
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-evidence-" + run.id }}
+          methodName: importOutputs
+          inputs:
+            mereBinaryPath: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.mereBinaryPath }}
+            mereRoot: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.workspace + "/root" }}
+            repository: local
+      - name: plan-smoke
+        dependsOn:
+          - step: import
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-evidence-" + run.id }}
+          methodName: planInstalledSmoke
+          inputs:
+            checkoutPath: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.checkoutPath }}
+            recipe: ${{ inputs.recipe }}
+            build: ${{ data.latest("mere-evidence-" + run.id, "build-result").attributes }}
+            repository: local
+            legacyPackages: []
+            legacyArgv: []
+      - name: smoke
+        dependsOn:
+          - step: plan-smoke
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-evidence-" + run.id }}
+          methodName: smokeSignedCandidate
+          inputs:
+            input: ${{ data.latest("mere-evidence-" + run.id, "installed-smoke-plan").attributes.input }}
+            built: ${{ data.latest("mere-evidence-" + run.id, "installed-smoke-plan").attributes.built }}
+            dependenciesPath: ""
+      - name: statement
+        dependsOn:
+          - step: build
+            condition: { type: succeeded }
+          - step: smoke
+            condition:
+              type: or
+              conditions: [{ type: succeeded }, { type: skipped }]
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-evidence-" + run.id }}
+          methodName: prepareLifecycleStatement
+          inputs:
+            source: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes }}
+            runId: ${{ run.id }}
+            validation: ${{ data.latest("mere-evidence-" + run.id, "validation-result").attributes }}
+            build: ${{ data.latest("mere-evidence-" + run.id, "build-result").attributes }}
+            smoke: >-
+              ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.hasSmoke ? data.latest("mere-evidence-" + run.id, "candidate-smoke").attributes : null }}
+      - name: sign
+        dependsOn:
+          - step: statement
+            condition: { type: succeeded }
+        task:
+          type: behavior
+          behavior: ${{ inputs.signerBinding }}
+          methodName: signBlob
+          inputs:
+            path: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-statement").attributes.path }}
+            bundle: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-statement").attributes.bundlePath }}
+version: 1

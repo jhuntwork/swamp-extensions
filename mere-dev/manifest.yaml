@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@jeremy/mere-dev"
-version: "2026.12.08.3"
+version: "2026.12.08.4"
 description: >
   Everything for MereLinux recipes: scan the tree and look up upstream
   versions, bump or rebuild a recipe, and validate, build, and import it with
@@ -17,10 +17,12 @@ models:
   - recipes.ts
   - source.ts
   - candidate_smoke.ts
+  - lifecycle_evidence.ts
 workflows:
   - merelinux-change.yaml
   - recipe-scan.yaml
   - recipe-candidate-smoke.yaml
+  - recipe-candidate-validation.yaml
   - recipe-installed-smoke.yaml
   - recipe-bump.yaml
   - recipe-rebuild.yaml
@@ -35,6 +37,8 @@ additionalFiles:
   - LICENSE.txt
   - mod_test.ts
   - candidate_smoke_test.ts
+  - lifecycle-workflow-sha256.txt
+  - lifecycle_evidence_test.ts
   - source_test.ts
   - recipes_test.ts
   - upstream_drift_test.ts
