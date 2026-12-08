@@ -1,0 +1,192 @@
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
+import { parse } from "jsr:@std/yaml@1.0.12";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { extension } from "./candidate_smoke.ts";
+
+const methods = extension.methods[0];
+const sha256 = (bytes: Uint8Array) =>
+  createHash("sha256").update(bytes).digest("hex");
+const publicKey = "fixture public key";
+const payload = "fixture candidate archive";
+
+type Mode = "ok" | "build-fails" | "import-changes-archive";
+
+async function withMereFixture(
+  mode: Mode,
+  run: (
+    dir: string,
+    input: Parameters<typeof methods.buildSignedCandidate.execute>[0]["input"],
+  ) => Promise<void>,
+) {
+  const dir = await Deno.makeTempDir({ prefix: "mere-candidate-test-" });
+  const prior = new Map<string, string | undefined>();
+  for (
+    const name of [
+      "SWAMP_REPO_DIR",
+      "MERE_SIGNING_KEY",
+      "PKGD_PUBLISH_TOKEN",
+      "GITHUB_TOKEN",
+    ]
+  ) {
+    prior.set(name, Deno.env.get(name));
+    Deno.env.set(name, name === "SWAMP_REPO_DIR" ? dir : "must-not-reach-mere");
+  }
+  try {
+    const recipe = "extra/htop";
+    const recipeDir = join(dir, "recipes", recipe);
+    await Deno.mkdir(recipeDir, { recursive: true });
+    await Deno.writeTextFile(join(recipeDir, "recipe.kdl"), "fixture recipe");
+    await Deno.writeTextFile(
+      join(recipeDir, "smoke.json"),
+      '{"package":"htop"}',
+    );
+    const mereBinaryPath = join(dir, "fixture-mere");
+    const filename = `htop-1.0-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`;
+    // Emulate just filesystem outcomes. The real Mere/QEMU run exercises
+    // archive signatures, installed content hashes and command execution.
+    await Deno.writeTextFile(
+      mereBinaryPath,
+      [
+        "#!/bin/sh",
+        "set -eu",
+        '[ -z "${MERE_SIGNING_KEY:-}${PKGD_PUBLISH_TOKEN:-}${GITHUB_TOKEN:-}" ]',
+        '[ "$1" = --root ]',
+        'root="$2"; shift 3',
+        'case "$1 $2" in',
+        '  "store init") mkdir -p "$root" ;;',
+        '  "dev validate") ;;',
+        '  "dev key")',
+        '    [ "$3" = generate ]',
+        `    printf '%s\\n' "$HOME" > "${join(dir, "signing-home")}"`,
+        '    mkdir -p "$HOME/.mere/keys"',
+        '    touch "$HOME/.mere/keys/mere.key"',
+        `    printf '%s' '${publicKey}' > "$HOME/.mere/keys/mere.pub" ;;`,
+        '  "dev build")',
+        '    test -f "$HOME/.mere/keys/mere.key"',
+        '    mkdir -p "$root/mere/dev/build/run" "$root/mere/dev/outputs/fixture"',
+        '    printf "fixture compiler log\\n" > "$root/mere/dev/build/run/build.log"',
+        mode === "build-fails"
+          ? "    exit 17"
+          : `    printf '%s' '${payload}' > "$root/mere/dev/outputs/fixture/${filename}"`,
+        "    ;;",
+        '  "dev import")',
+        '    test -f "$HOME/.mere/keys/mere.key"',
+        '    path="$root/mere/dev/repo/local"',
+        '    mkdir -p "$path/packages"',
+        '    touch "$path/repo.db" "$path/repo.db.sig"',
+        mode === "import-changes-archive"
+          ? `    printf 'different' > "$path/packages/${filename}" ;;`
+          : '    cp "$4" "$path/packages/" ;;',
+        "  *) exit 2 ;;",
+        "esac",
+        "",
+      ].join("\n"),
+    );
+    await Deno.chmod(mereBinaryPath, 0o700);
+    await run(dir, {
+      checkoutPath: dir,
+      recipeDir,
+      mereBinaryPath,
+      mereBinarySha256: sha256(await Deno.readFile(mereBinaryPath)),
+      recipeSha256: sha256(await Deno.readFile(join(recipeDir, "recipe.kdl"))),
+      declarationSha256: sha256(
+        await Deno.readFile(join(recipeDir, "smoke.json")),
+      ),
+      recipe,
+      package: "htop",
+    });
+  } finally {
+    for (const [name, old] of prior) {
+      if (old === undefined) Deno.env.delete(name);
+      else Deno.env.set(name, old);
+    }
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+async function checkCleanup(dir: string): Promise<string> {
+  const home = (await Deno.readTextFile(join(dir, "signing-home"))).trim();
+  assert(home !== Deno.env.get("HOME"));
+  await assertRejects(() => Deno.stat(home), Deno.errors.NotFound);
+  const parents = join(dir, ".swamp", "mere-dev", "candidate-smoke");
+  const runs = [];
+  for await (const run of Deno.readDir(parents)) runs.push(run.name);
+  assertEquals(runs.length, 1);
+  const run = join(parents, runs[0]);
+  await assertRejects(() => Deno.stat(join(run, "root")), Deno.errors.NotFound);
+  assertEquals(
+    await Deno.readTextFile(join(run, "recipe-build.log")),
+    "fixture compiler log\n",
+  );
+  return run;
+}
+
+Deno.test("candidate build retains exact archive and public key but discards build and signing roots", async () => {
+  await withMereFixture("ok", async (dir, input) => {
+    let saved: Record<string, unknown> | undefined;
+    await methods.buildSignedCandidate.execute({ input, timeoutMinutes: 1 }, {
+      writeResource: (_spec, _name, attributes) => {
+        saved = attributes as Record<string, unknown>;
+        return Promise.resolve({ name: "signed-candidate" });
+      },
+    });
+    const root = await checkCleanup(dir);
+    assert(saved);
+    assertEquals(saved.signingHomeRemoved, true);
+    assertEquals(saved.repository, join(root, "repository"));
+    assertEquals(saved.versionRelease, "1.0-1");
+    assertEquals(
+      saved.archiveSha256,
+      sha256(new TextEncoder().encode(payload)),
+    );
+    assertEquals(await Deno.readTextFile(String(saved.archive)), payload);
+    assertEquals(await Deno.readTextFile(String(saved.publicKey)), publicKey);
+  });
+});
+
+for (
+  const [mode, message] of [
+    ["build-fails", "build failed (exit 17"],
+    ["import-changes-archive", "Import changed the candidate archive"],
+  ] as const
+) {
+  Deno.test(`${mode} fails closed and removes the ephemeral signing key`, async () => {
+    await withMereFixture(mode, async (dir, input) => {
+      await assertRejects(
+        () =>
+          methods.buildSignedCandidate.execute({ input, timeoutMinutes: 1 }, {
+            writeResource: () =>
+              Promise.reject(new Error("Unexpected success resource")),
+          }),
+        Error,
+        message,
+      );
+      await checkCleanup(dir);
+    });
+  });
+}
+
+Deno.test("candidate workflow sends the signed build record directly to smoke without delivery", async () => {
+  const workflow = parse(
+    await Deno.readTextFile(
+      new URL("./recipe-candidate-smoke.yaml", import.meta.url),
+    ),
+  ) as {
+    name: string;
+    jobs: {
+      steps: {
+        name: string;
+        task: { methodName: string; inputs: Record<string, string> };
+      }[];
+    }[];
+  };
+  assertEquals(workflow.name, "@jeremy/mere-dev/recipe-candidate-smoke");
+  const steps = workflow.jobs.flatMap((job) => job.steps);
+  assertEquals(steps.map((step) => step.task.methodName), [
+    "inspectSmokeRecipe",
+    "buildSignedCandidate",
+    "smokeSignedCandidate",
+  ]);
+  assert(steps[2].task.inputs.built.includes('"signed-candidate"'));
+});

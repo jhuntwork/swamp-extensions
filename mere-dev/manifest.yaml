@@ -1,12 +1,13 @@
 manifestVersion: 1
 name: "@jeremy/mere-dev"
-version: "2026.12.06.1"
+version: "2026.12.08.1"
 description: >
   Everything for MereLinux recipes: scan the tree and look up upstream
   versions, bump or rebuild a recipe, and validate, build, and import it with
   mere, then deliver the change. Delivery uses a subject and rationale for
   commit/PR text; build and smoke evidence stays in check metadata. Invokes mere
-  directly without a shell wrapper; smoke tests run in @jeremy/mere-shell.
+  directly without a shell wrapper. Test installed candidates in a Mere shell
+  or run the isolated, disposable-signing workflow in offline QEMU.
 repository: "https://github.com/jhuntwork/swamp-extensions"
 license: MIT
 paths:
@@ -15,9 +16,11 @@ models:
   - mod.ts
   - recipes.ts
   - source.ts
+  - candidate_smoke.ts
 workflows:
   - merelinux-change.yaml
   - recipe-scan.yaml
+  - recipe-candidate-smoke.yaml
   - recipe-bump.yaml
   - recipe-rebuild.yaml
 vaults: []
@@ -30,6 +33,7 @@ additionalFiles:
   - README.md
   - LICENSE.txt
   - mod_test.ts
+  - candidate_smoke_test.ts
   - source_test.ts
   - recipes_test.ts
   - upstream_drift_test.ts
