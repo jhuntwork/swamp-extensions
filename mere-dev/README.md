@@ -8,12 +8,12 @@ Everything for working on MereLinux recipes. One extension, three behaviors:
 | `@jeremy/mere-dev/recipes` | Reads the recipe tree: `scan`, `read`, and the edits a version bump needs (`setVersion`, `bumpRelease`, `workspace`, `cleanWorktree`, `dependents`, `recordReviewNotes`, `summarize`). It never runs `mere`. |
 | `@jeremy/mere-dev/source` | Looks up the newest upstream version of each recipe (GitHub tags and releases, then Anitya), and downloads and hashes sources for a bump. |
 
-Four workflows use them: `recipe-scan` (parse every recipe and report which are
-behind upstream), `recipe-bump` and `recipe-rebuild` (change one recipe, build it,
-and hand the change to `@jeremy/mere-delivery`), and `merelinux-change` (the
-same path for a change you implemented yourself).
+`recipe-scan` reports upstream drift. `recipe-bump`, `recipe-rebuild`, and
+`merelinux-change` hand implementation-ready changes to `@jeremy/mere-delivery`.
+`recipe-candidate-smoke` tests a signed release candidate without delivering it.
 
-`@jeremy/mere-shell` runs the installed-package smoke test. `mere dev build`
+`@jeremy/mere-shell` runs the delivery workflows' installed-package smoke tests.
+`mere dev build`
 manages its own namespace, so building inside `mere shell` would nest namespaces
 and conflict; that is why the build commands here run `mere` directly.
 
@@ -114,6 +114,38 @@ swamp workflow run @jeremy/mere-dev/recipe-scan
 swamp report get @jeremy/mere-dev/upstream-drift \
   --workflow @jeremy/mere-dev/recipe-scan --markdown
 ```
+
+## Testing a signed candidate in QEMU
+
+Run `recipe-candidate-smoke` on a trusted local Mere Linux checkout with a
+`smoke.json` beside the selected recipe. The workflow requires Linux x86_64,
+a verified static Mere binary, and the checkout's
+[QEMU smoke-test tools](https://github.com/jhuntwork/merelinux/blob/main/test/qemu/README.md#recipe-local-installed-package-smoke-tests).
+
+```sh
+swamp workflow run @jeremy/mere-dev/recipe-candidate-smoke \
+  --input checkoutPath=/absolute/path/to/merelinux \
+  --input recipe=extra/htop \
+  --input mereBinaryPath=/absolute/path/to/static/mere
+```
+
+For a package with runtime dependencies, provide `dependenciesPath` pointing
+at an offline public repository snapshot: `repo.db`, `repo.db.sig`, and the
+required archives in `packages/`. The guest has no network access. The
+`buildTimeoutMinutes` input defaults to 15 (maximum 60).
+
+The workflow checks the declaration, validates and builds in a private Mere
+root, and imports the declared package using a disposable development key. It
+retains the signed repository and build logs, then removes the private signing
+home and build root before booting QEMU. The checkout's runner checks the
+installed store object and exact archive SHA-256 before running the test.
+`signed-candidate` and `candidate-smoke` records point to the archive, serial
+log, and resolved profile. Local evidence lives under
+`.swamp/mere-dev/candidate-smoke/` and is not removed when the records expire.
+
+This workflow does not use the host's Mere signing key, publish packages, or
+open a pull request. Its processes receive a restricted environment, not a
+sandbox for untrusted PR code. It is intended for maintainer-selected checkouts.
 
 ## Bumping and rebuilding
 
