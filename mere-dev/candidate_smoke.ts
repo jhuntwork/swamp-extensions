@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { basename, join, relative } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { z } from "npm:zod@4.1.12";
 import { runCommand } from "./lib/runner.ts";
 
@@ -254,6 +256,176 @@ async function inspectDeclaration(
   }
 }
 
+const dependencySnapshot = z.object({
+  path: z.union([z.literal(""), absolute]),
+  archiveCount: z.number().int().nonnegative(),
+  repoSha256: sha,
+});
+
+/** Identify the requested store object; Mere later verifies the signed DB. */
+export function candidateContentHash(
+  path: string,
+  name: string,
+  archiveId: string,
+): string {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    database.exec("PRAGMA trusted_schema=OFF");
+    const rows = database.prepare(
+      "SELECT content_hash FROM packages WHERE name=? AND arch='x86_64' AND archive_hash=?",
+    ).all(name, archiveId);
+    if (rows.length !== 1) {
+      throw new Error(
+        "Could not uniquely identify the candidate in repository metadata",
+      );
+    }
+    return sha.parse(rows[0].content_hash);
+  } finally {
+    database.close();
+  }
+}
+
+async function prepareDependencyMirror(
+  input: z.infer<typeof inspected>,
+  built: z.infer<typeof smokeArtifact>,
+  attempt: string,
+  home: string,
+  context: Context,
+): Promise<z.infer<typeof dependencySnapshot>> {
+  const root = join(attempt, "resolve-root");
+  const local = join(attempt, "resolve-repo");
+  const mirror = join(attempt, "dependency-snapshot");
+  const name = basename(built.archive);
+  const prefix = `${input.package}-${built.versionRelease}-x86_64-`;
+  if (
+    !/^[A-Za-z0-9._+~:-]+-[0-9]+$/.test(built.versionRelease) ||
+    !name.startsWith(prefix) ||
+    !/^[0-9a-f]{64}\.pkg\.tar\.zst$/.test(name.slice(prefix.length))
+  ) {
+    throw new Error(
+      "Cannot resolve dependencies for an invalid candidate archive name",
+    );
+  }
+  const mere = (step: string, args: string[], ms = 90_000) =>
+    execute(
+      input.mereBinaryPath,
+      ["--root", root, "--no-color", ...args],
+      home,
+      attempt,
+      step,
+      ms,
+      context,
+    );
+  try {
+    await Deno.mkdir(join(local, "packages"), { recursive: true });
+    for (const file of ["repo.db", "repo.db.sig"]) {
+      await Deno.copyFile(join(built.repository, file), join(local, file));
+    }
+    await Deno.copyFile(built.archive, join(local, "packages", name));
+    // Read only the identity needed to pin resolution. Mere verifies the
+    // signed metadata and archive before any result is accepted.
+    const archiveId = name.slice(prefix.length, prefix.length + 64);
+    const contentHash = candidateContentHash(
+      join(local, "repo.db"),
+      input.package,
+      archiveId,
+    );
+    await mere("deps-init", ["store", "init"]);
+    const mereDir = join(root, "mere");
+    const key = join(mereDir, "keys", "candidate.pub");
+    if ((await Deno.stat(built.publicKey)).size !== 48) {
+      throw new Error("Expected a Mere Ed25519 public key");
+    }
+    await Deno.copyFile(built.publicKey, key);
+    await mere("deps-key", ["dev", "key", "fingerprint", key]);
+    const fingerprint = sha.parse(
+      (await Deno.readTextFile(join(attempt, "deps-key.stdout.log"))).trim()
+        .split(/\s+/).at(-1),
+    );
+    const config = join(mereDir, "config.kdl");
+    // Only use the official config bootstrapped by the verified Mere binary.
+    await Deno.writeTextFile(
+      config,
+      `\nrepo "candidate-local" {\n url "${
+        pathToFileURL(local).href
+      }"\n priority 0\n trusted-fingerprints "${fingerprint}"\n}\n`,
+      { append: true },
+    );
+    const profile = join(attempt, "dependency-request.kdl");
+    await Deno.writeTextFile(
+      profile,
+      `profile {\n package "${input.package}" content-hash="${contentHash}"\n}\n`,
+    );
+    await mere("deps-resolve", [
+      "profile",
+      "apply",
+      profile,
+      "-p",
+      "candidate-deps",
+    ], 240_000);
+    const cache = join(mereDir, "cache");
+    const packages = join(cache, "packages");
+    if (await digest(join(packages, name)) !== built.archiveSha256) {
+      throw new Error(
+        "Dependency resolution did not use the recorded candidate archive",
+      );
+    }
+    const official = [];
+    for await (const entry of Deno.readDir(join(cache, "repos"))) {
+      if (entry.isDirectory && entry.name.startsWith("mere-")) {
+        official.push(entry.name);
+      }
+    }
+    if (official.length !== 1) {
+      throw new Error("Expected one verified public Mere repository cache");
+    }
+    const signedMetadata = join(cache, "repos", official[0], "current");
+    await Deno.mkdir(join(mirror, "packages"), { recursive: true });
+    for (const file of ["repo.db", "repo.db.sig"]) {
+      await Deno.copyFile(join(signedMetadata, file), join(mirror, file));
+    }
+    const checksums: string[] = [];
+    for await (const entry of Deno.readDir(packages)) {
+      if (
+        !entry.isFile || entry.name === name ||
+        !entry.name.endsWith(".pkg.tar.zst")
+      ) continue;
+      await Deno.rename(
+        join(packages, entry.name),
+        join(mirror, "packages", entry.name),
+      );
+      checksums.push(
+        `${await digest(
+          join(mirror, "packages", entry.name),
+        )}  packages/${entry.name}`,
+      );
+    }
+    const repoSha256 = await digest(join(mirror, "repo.db"));
+    await Deno.writeTextFile(
+      join(mirror, "SHA256SUMS"),
+      [
+        `${repoSha256}  repo.db`,
+        `${await digest(join(mirror, "repo.db.sig"))}  repo.db.sig`,
+        ...checksums.sort(),
+      ].join("\n") + "\n",
+    );
+    return {
+      path: checksums.length ? mirror : "",
+      archiveCount: checksums.length,
+      repoSha256,
+    };
+  } catch (error) {
+    await discardBuildRoot(mirror);
+    throw error;
+  } finally {
+    try {
+      await discardBuildRoot(root);
+    } finally {
+      await discardBuildRoot(local);
+    }
+  }
+}
+
 export const extension = {
   type: "@jeremy/mere-dev",
   resources: {
@@ -284,6 +456,7 @@ export const extension = {
         archiveSha256: sha,
         serialLogPath: absolute.optional(),
         resolvedProfilePath: absolute.optional(),
+        dependencySnapshot: dependencySnapshot.optional(),
       }),
       lifetime: "7d",
       garbageCollection: 5,
@@ -603,7 +776,26 @@ export const extension = {
           prefix: "mere-candidate-smoke-",
         });
         let failure: unknown;
+        let snapshot: z.infer<typeof dependencySnapshot> | undefined;
         try {
+          if (!dependenciesPath) {
+            context.logger?.info(
+              "Resolving public runtime dependencies for {package}",
+              { package: input.package },
+            );
+            snapshot = await prepareDependencyMirror(
+              input,
+              built,
+              attempt,
+              home,
+              context,
+            );
+            dependenciesPath = snapshot.path;
+            context.logger?.info(
+              "Prepared {count} dependency archives from {snapshot}",
+              { count: snapshot.archiveCount, snapshot: snapshot.repoSha256 },
+            );
+          }
           await execute(
             "/usr/bin/python3",
             [
@@ -653,6 +845,7 @@ export const extension = {
             ok: failure === undefined,
             resultsPath,
             archiveSha256: built.archiveSha256,
+            ...(snapshot ? { dependencySnapshot: snapshot } : {}),
             ...evidence,
           },
         );
