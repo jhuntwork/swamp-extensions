@@ -2,7 +2,38 @@ import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
 import { parse } from "jsr:@std/yaml@1.0.12";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { extension } from "./candidate_smoke.ts";
+import { DatabaseSync } from "node:sqlite";
+import { candidateContentHash, extension } from "./candidate_smoke.ts";
+
+Deno.test("dependency preflight pins the archive identity, not a matching version or another architecture", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const path = join(dir, "repo.db");
+    using db = new DatabaseSync(path);
+    db.exec(
+      "CREATE TABLE packages(name TEXT, arch TEXT, archive_hash TEXT, content_hash TEXT)",
+    );
+    const add = db.prepare("INSERT INTO packages VALUES (?, ?, ?, ?)");
+    add.run("python", "aarch64", "a".repeat(64), "b".repeat(64));
+    add.run("python", "x86_64", "d".repeat(64), "e".repeat(64));
+    add.run("python", "x86_64", "a".repeat(64), "c".repeat(64));
+    assertEquals(
+      candidateContentHash(path, "python", "a".repeat(64)),
+      "c".repeat(64),
+    );
+    add.run("python", "x86_64", "a".repeat(64), "f".repeat(64));
+    await assertRejects(
+      async () => {
+        await Promise.resolve();
+        candidateContentHash(path, "python", "a".repeat(64));
+      },
+      Error,
+      "uniquely identify",
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 const methods = extension.methods[0];
 const sha256 = (bytes: Uint8Array) =>

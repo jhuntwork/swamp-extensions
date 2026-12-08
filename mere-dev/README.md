@@ -130,10 +130,12 @@ swamp workflow run @jeremy/mere-dev/recipe-candidate-smoke \
   --input mereBinaryPath=/absolute/path/to/static/mere
 ```
 
-For a package with runtime dependencies, provide `dependenciesPath` pointing
-at an offline public repository snapshot: `repo.db`, `repo.db.sig`, and the
-required archives in `packages/`. The guest has no network access. The
-`buildTimeoutMinutes` input defaults to 15 (maximum 60).
+By default, the host resolves the exact candidate with Mere against the public
+repository, then saves the verified signed metadata and only the downloaded
+runtime dependency archives. The temporary resolution store is removed before
+QEMU boots. The guest has no network access. To replay a snapshot, set
+`dependenciesPath` to its directory (`repo.db`, `repo.db.sig`, and the archives
+in `packages/`). The `buildTimeoutMinutes` input defaults to 15 (maximum 60).
 
 The workflow checks the declaration, validates and builds in a private Mere
 root, and imports the declared package using a disposable development key. It
@@ -141,7 +143,8 @@ retains the signed repository and build logs, then removes the private signing
 home and build root before booting QEMU. The checkout's runner checks the
 installed store object and exact archive SHA-256 before running the test.
 `signed-candidate` and `candidate-smoke` records point to the archive, serial
-log, and resolved profile. Local evidence lives under
+log, resolved profile, and (when prepared automatically) the dependency snapshot
+and its checksums. Local evidence lives under
 `.swamp/mere-dev/candidate-smoke/` and is not removed when the records expire.
 
 This workflow does not use the host's Mere signing key, publish packages, or
@@ -165,8 +168,8 @@ then hands the change to `@jeremy/mere-delivery/deliver-change`. Create a
 build record from the current run. If `smoke.json` is present, QEMU tests the
 imported archive matching that build's SHA-256, without rebuilding it. The
 QEMU check requires Linux x86_64 and a static Mere binary; use
-`smokeDependenciesPath` for recipes that need an offline dependency snapshot.
-A missing dependency or invalid declaration fails the check rather than
+`smokeDependenciesPath` to replay a saved snapshot instead of resolving against
+the current public repository. A missing dependency or invalid declaration fails the check rather than
 falling back to another test.
 
 Without `smoke.json`, supply the legacy package list and exact argv and bind
