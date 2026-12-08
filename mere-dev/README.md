@@ -154,6 +154,47 @@ timeouts stop the command's process group before cleanup. This is not a sandbox
 for untrusted PR code, and abruptly killing Swamp itself can leave temporary
 directories. Use it on maintainer-selected checkouts.
 
+## Attesting recipe development before delivery
+
+`recipe-candidate-validation` validates and builds one recipe against a clean,
+committed Mere Linux checkout. It runs the installed QEMU test if the recipe has
+`smoke.json`; otherwise it records `not-required`, which the verifier accepts
+only when its independent policy permits. Mere runs the recipe's own build
+phases; this workflow does not yet emit separate named recipe-check results.
+Use it with a verification policy that requires no additional named checks.
+
+```sh
+swamp workflow run @jeremy/mere-dev/recipe-candidate-validation \
+  --input checkoutPath=/absolute/path/to/merelinux \
+  --input recipe=extra/htop \
+  --input mereBinaryPath=/absolute/path/to/static/mere \
+  --input signerBinding=recipe-attestation-signer
+```
+
+Use a trusted local checkout under exclusive control for the duration of the
+run. The initial and final source checks reject changed, untracked, and ignored
+files. This is not a sandbox for untrusted recipes or a defense against a
+compromised checkout or signing host. The normal Mere development key is used
+for package outputs; configure a separate `@dataverket/cosign/signer` binding
+with a maintainer-controlled attestation key (via a vault or key provider).
+Install that signer extension separately. For offline pinned-key verification,
+configure the signer with `tlog=false`.
+
+The last step signs a statement derived from this run's successful validation,
+build and optional smoke records. `lifecycle-statement` points to the statement
+and detached bundle paths; only a successful sign step completes the proof.
+The workflow never pushes evidence, opens PRs, or publishes packages. The
+verifier and the required inputs are described in
+[Mere Linux's attestation format](https://github.com/jhuntwork/merelinux/blob/main/docs/recipe-development-attestations.md).
+The source, archive and signature are distinct: only the attestation key is a
+verifier trust root.
+
+The workflow fingerprint is `lifecycle-workflow-sha256.txt`. It hashes a
+sorted `sha256sum` manifest of the workflow YAML, the extension manifest,
+`mod.ts`, `candidate_smoke.ts`, `lifecycle_evidence.ts`, and the non-test
+TypeScript files in `lib/`. The contract test checks that the file matches.
+Run-local build artifacts and logs live under `.swamp/mere-dev/lifecycle/`.
+
 ## Bumping and rebuilding
 
 `recipe-bump` picks the target version (the newest in the recipe's current
