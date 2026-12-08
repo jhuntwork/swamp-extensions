@@ -1,0 +1,26 @@
+manifestVersion: 1
+name: "@jeremy/mere-evidence-delivery"
+version: "2026.12.08.1"
+description: Deliver a committed Mere Linux recipe candidate with signed lifecycle evidence, or publish and notify using an existing proof without rebuilding.
+repository: "https://github.com/jhuntwork/swamp-extensions"
+license: MIT
+paths:
+  base: manifest
+models:
+  - evidence.ts
+  - notify.ts
+workflows:
+  - recipe-attested-delivery.yaml
+  - recipe-evidence-publish.yaml
+additionalFiles:
+  - README.md
+  - LICENSE.txt
+  - evidence_test.ts
+  - notify_test.ts
+platforms: [linux-x86_64]
+labels: [mere, recipe, attestation, delivery]
+dependencies:
+  - "@jeremy/mere-dev"
+  - "@jeremy/mere-delivery"
+  - "@jeremy/github-pr"
+  - "@swamp/git"
