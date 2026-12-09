@@ -3,12 +3,14 @@ import { blake3 } from "npm:@noble/hashes@2.0.1/blake3.js";
 import { join } from "node:path";
 import {
   candidateUrl,
+  githubRepo,
   isNewer,
   type LookupInput,
   lookupLatest,
   RateLimited,
 } from "./lib/upstream.ts";
 import { runCommand } from "./lib/runner.ts";
+import { advisoriesForBump, type AdvisoryProviders } from "./lib/advisories.ts";
 import {
   bumpKind,
   compareVersions,
@@ -273,6 +275,47 @@ const LatestArgs = z.object({
   anityaProjectId: z.number().int().optional(),
 });
 
+const AdvisorySchema = z.object({
+  name: z.string(),
+  currentVersion: z.string(),
+  targetVersion: z.string(),
+  status: z.enum(["fixed", "none-known", "no-data"]).describe(
+    "fixed: advisories the bump resolves. none-known: a source tracks the " +
+      "package and nothing affects the current version. no-data: no source " +
+      "covers the package, which says nothing about its security.",
+  ),
+  advisories: z.array(z.object({
+    id: z.string(),
+    aliases: z.array(z.string()),
+    source: z.enum(["osv", "ghsa"]),
+    severity: z.string().optional(),
+    summary: z.string().optional(),
+    fixedIn: z.string().optional(),
+  })),
+  sources: z.array(z.object({
+    source: z.string(),
+    ok: z.boolean(),
+    note: z.string().optional(),
+  })),
+  checkedAt: z.string(),
+  durationMs: z.number().nonnegative(),
+  schemaVersion: z.literal(1),
+});
+
+const ScanAdvisoriesArgs = z.object({
+  upstreamBinding: z.string().min(1).default("merelinux-upstream").describe(
+    "The source binding whose scanLatest results list the pending bumps.",
+  ),
+  ecosystems: z.array(z.string().min(1)).min(1).default([
+    "Alpine:v3.23",
+    "Debian:13",
+  ]).describe("OSV ecosystems to query by package name and version."),
+  nameAliases: z.record(z.string(), z.string()).default({}).describe(
+    "Recipe name to package name, for recipes the ecosystems name differently.",
+  ),
+  concurrency: z.number().int().min(1).max(8).default(4),
+});
+
 const ScanLatestArgs = z.object({
   recipeBinding: z.string().min(1).default("merelinux"),
   concurrency: z.number().int().min(1).max(16).default(4),
@@ -429,6 +472,13 @@ export const model = {
     upstream: {
       description: "Latest upstream version of one recipe",
       schema: UpstreamSchema,
+      lifetime: "infinite",
+      garbageCollection: 20,
+    },
+    advisory: {
+      description:
+        "Security advisories fixed by moving one recipe to its target version",
+      schema: AdvisorySchema,
       lifetime: "infinite",
       garbageCollection: 20,
     },
@@ -628,6 +678,85 @@ export const model = {
                 providers,
                 context,
                 state,
+              );
+            }
+          }),
+        );
+        return { dataHandles: handles };
+      },
+    },
+    scanAdvisories: {
+      description:
+        "For every recipe with a newer upstream version, list the security " +
+        "advisories the bump fixes: those that affect the current version " +
+        "but not the target. Reads OSV (Alpine and Debian data) and GitHub " +
+        "repository advisories. A recipe no source covers is reported as " +
+        "no-data, never as clean. A failed source is noted on the recipe, " +
+        "not a failure of the scan.",
+      kind: "read",
+      arguments: ScanAdvisoriesArgs,
+      execute: async (
+        args: z.infer<typeof ScanAdvisoriesArgs>,
+        context: UpstreamContext,
+      ) => {
+        const base = await providersFor(context);
+        const providers: AdvisoryProviders = {
+          fetcher: base.fetcher,
+          signal: base.signal,
+          ...(base.githubToken ? { githubToken: base.githubToken } : {}),
+          ecosystems: args.ecosystems,
+          nameAliases: args.nameAliases,
+        };
+        const records = await context.readModelData(
+          args.upstreamBinding,
+          "upstream",
+        );
+        const pending = records.map((r) => UpstreamSchema.parse(r.attributes))
+          .flatMap((u) => {
+            const target = [u.latestInSeries, u.latestVersion].find((v) =>
+              v !== undefined && compareVersions(v, u.currentVersion) > 0
+            );
+            return u.isNewer && target
+              ? [{
+                name: u.name,
+                current: u.currentVersion,
+                target,
+                repo: githubRepo(u.candidateUrl ?? ""),
+              }]
+              : [];
+          });
+        if (records.length === 0) {
+          throw new Error(
+            `no upstream data in "${args.upstreamBinding}"; run its scanLatest first`,
+          );
+        }
+        const handles: { name: string }[] = new Array(pending.length);
+        let next = 0;
+        await Promise.all(
+          Array.from({ length: args.concurrency }, async () => {
+            while (next < pending.length) {
+              context.signal.throwIfAborted();
+              const index = next++;
+              const item = pending[index];
+              const started = performance.now();
+              const result = await advisoriesForBump({
+                name: item.name,
+                current: item.current,
+                target: item.target,
+                ...(item.repo ? { githubRepo: item.repo } : {}),
+              }, providers);
+              handles[index] = await context.writeResource(
+                "advisory",
+                `advisory-${item.name}`,
+                {
+                  name: item.name,
+                  currentVersion: item.current,
+                  targetVersion: item.target,
+                  ...result,
+                  checkedAt: new Date().toISOString(),
+                  durationMs: performance.now() - started,
+                  schemaVersion: 1,
+                },
               );
             }
           }),

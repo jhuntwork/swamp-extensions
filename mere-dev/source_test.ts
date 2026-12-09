@@ -1,5 +1,5 @@
 import { assertEquals, assertRejects } from "./lib/assert_test.ts";
-import { downloadArtifact } from "./source.ts";
+import { downloadArtifact, model } from "./source.ts";
 
 Deno.test("source hashes streamed bytes and stores the exact artifact", async () => {
   const dir = await Deno.makeTempDir();
@@ -147,4 +147,88 @@ Deno.test("source reuses a verified cache and re-downloads a corrupted one", asy
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("scanAdvisories writes one advisory per pending bump and skips current recipes", async () => {
+  const upstream = (
+    name: string,
+    current: string,
+    latest: string,
+    url = "",
+  ) => ({
+    attributes: {
+      name,
+      currentVersion: current,
+      latestVersion: latest,
+      latestInSeries: latest,
+      isNewer: current !== latest,
+      provider: "github",
+      candidateUrl: url,
+      checkedAt: "2026-12-09T00:00:00Z",
+      durationMs: 1,
+      schemaVersion: 1,
+    },
+  });
+  const written: Record<string, Record<string, unknown>> = {};
+  const fetcher: typeof fetch = (input, init) => {
+    if (String(input).includes("/v1/query")) {
+      const body = JSON.parse(String(init?.body));
+      const hit = body.package.name === "vim" && body.version === "1.0";
+      return Promise.resolve(Response.json({
+        vulns: hit || (body.package.name === "curl" && !body.version)
+          ? [{ id: "ALPINE-CVE-2026-1" }]
+          : [],
+      }));
+    }
+    return Promise.resolve(Response.json([]));
+  };
+  const context = {
+    signal: new AbortController().signal,
+    globalArgs: { githubToken: "t", anityaBaseUrl: "https://example.org" },
+    fetcher,
+    readModelData: () =>
+      Promise.resolve([
+        upstream("vim", "1.0", "1.1"),
+        upstream("curl", "8.0", "8.1"),
+        upstream("libdrm", "2.4.1", "2.4.2"),
+        upstream("same", "3.0", "3.0"),
+      ]),
+    writeResource: (
+      _spec: string,
+      name: string,
+      data: Record<string, unknown>,
+    ) => {
+      written[name] = data;
+      return Promise.resolve({ name });
+    },
+  };
+  // deno-lint-ignore no-explicit-any
+  const method = (model.methods as any).scanAdvisories;
+  const args = method.arguments.parse({ ecosystems: ["Alpine:v3.23"] });
+  const result = await method.execute(args, context);
+  assertEquals(result.dataHandles.length, 3);
+  assertEquals(Object.keys(written).sort(), [
+    "advisory-curl",
+    "advisory-libdrm",
+    "advisory-vim",
+  ]);
+  assertEquals(written["advisory-vim"].status, "fixed");
+  assertEquals(written["advisory-curl"].status, "none-known");
+  assertEquals(written["advisory-libdrm"].status, "no-data");
+});
+
+Deno.test("scanAdvisories fails when the upstream binding has no data", async () => {
+  // deno-lint-ignore no-explicit-any
+  const method = (model.methods as any).scanAdvisories;
+  await assertRejects(
+    () =>
+      method.execute(method.arguments.parse({}), {
+        signal: new AbortController().signal,
+        globalArgs: { githubToken: "t", anityaBaseUrl: "https://example.org" },
+        readModelData: () => Promise.resolve([]),
+        writeResource: () => Promise.reject(new Error("unexpected")),
+      }),
+    Error,
+    "run its scanLatest first",
+  );
 });

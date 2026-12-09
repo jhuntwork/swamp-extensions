@@ -132,6 +132,34 @@ swamp report get @jeremy/mere-dev/upstream-drift \
   --workflow @jeremy/mere-dev/recipe-scan --markdown
 ```
 
+### Finding security fixes in pending bumps
+
+`scanAdvisories` on the `source` behavior reads the `upstream` data that
+`scanLatest` wrote and, for each recipe with a newer version, lists the
+advisories the bump fixes: those that affect the current version but not the
+target. It queries [OSV](https://osv.dev) (by default the Alpine and Debian
+data, by package name and version) and each GitHub repository's published
+advisories, and writes one `advisory` resource per recipe.
+
+```sh
+swamp model method run merelinux-upstream scanLatest
+swamp model method run merelinux-upstream scanAdvisories
+```
+
+Each record has one of three states:
+
+- `fixed`: advisories the bump resolves, with CVE or GHSA IDs, severity when a
+  source gives one, and the fixed-in version for GitHub advisories.
+- `none-known`: a source tracks the package and no advisory affects the
+  current version.
+- `no-data`: no source covers the package. This says nothing about whether the
+  bump matters for security; read the release notes.
+
+Both OSV ecosystems and GitHub lag upstream by days, so `none-known` means no
+known advisory, not none. Recipes whose package has a different name in the
+ecosystem (Debian ships `lua` as `lua5.4`) can be mapped with `nameAliases`.
+A source that fails is noted on the recipe and does not fail the scan.
+
 ## Testing a signed candidate in QEMU
 
 Run `recipe-candidate-smoke` on a trusted local Mere Linux checkout with a

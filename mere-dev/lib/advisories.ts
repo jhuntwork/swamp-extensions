@@ -1,0 +1,302 @@
+import { compareVersions } from "./versions.ts";
+
+/** One security advisory that applies to the current version of a recipe. */
+export interface Advisory {
+  /** CVE ID when one exists, otherwise the database's own ID. */
+  id: string;
+  aliases: string[];
+  source: "osv" | "ghsa";
+  severity?: string;
+  summary?: string;
+  /** Version that fixes it, when the source states one. */
+  fixedIn?: string;
+}
+
+export interface SourceNote {
+  source: string;
+  ok: boolean;
+  note?: string;
+}
+
+export interface AdvisoryResult {
+  status: "fixed" | "none-known" | "no-data";
+  advisories: Advisory[];
+  sources: SourceNote[];
+}
+
+export interface AdvisoryProviders {
+  fetcher: typeof fetch;
+  signal: AbortSignal;
+  githubToken?: string;
+  osvBaseUrl?: string;
+  githubApiUrl?: string;
+  ecosystems: string[];
+  /** Maps a recipe name to the package name used by the OSV ecosystems. */
+  nameAliases: Record<string, string>;
+  requestTimeoutMs?: number;
+}
+
+export interface OsvVuln {
+  id: string;
+  aliases?: string[];
+  summary?: string;
+  database_specific?: { severity?: unknown };
+}
+
+async function request(
+  url: string,
+  providers: AdvisoryProviders,
+  init: RequestInit = {},
+): Promise<unknown> {
+  const timeoutMs = providers.requestTimeoutMs ?? 20_000;
+  const response = await providers.fetcher(url, {
+    ...init,
+    signal: AbortSignal.any([
+      providers.signal,
+      AbortSignal.timeout(timeoutMs),
+    ]),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`HTTP ${response.status} from ${new URL(url).host}`);
+  }
+  return await response.json();
+}
+
+/** Every OSV vulnerability that affects `version` of `name` in `ecosystem`. */
+export async function queryOsv(
+  ecosystem: string,
+  name: string,
+  version: string | undefined,
+  providers: AdvisoryProviders,
+): Promise<OsvVuln[]> {
+  const base = providers.osvBaseUrl ?? "https://api.osv.dev";
+  const found: OsvVuln[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const body = {
+      package: { name, ecosystem },
+      ...(version ? { version } : {}),
+      ...(pageToken ? { page_token: pageToken } : {}),
+    };
+    const json = await request(`${base}/v1/query`, providers, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }) as { vulns?: OsvVuln[]; next_page_token?: string };
+    found.push(...(json.vulns ?? []));
+    pageToken = json.next_page_token;
+    if (!pageToken) break;
+  }
+  return found;
+}
+
+/** The CVE ID when the record has one, else the record's own ID. */
+export function canonicalId(vuln: OsvVuln): string {
+  const all = [vuln.id, ...(vuln.aliases ?? [])];
+  const cve = all.find((id) => /^CVE-\d{4}-\d+$/.test(id));
+  if (cve) return cve;
+  const embedded = /^[A-Z]+-(CVE-\d{4}-\d+)$/.exec(vuln.id);
+  return embedded ? embedded[1] : vuln.id;
+}
+
+function toAdvisory(vuln: OsvVuln): Advisory {
+  const id = canonicalId(vuln);
+  const severity = vuln.database_specific?.severity;
+  return {
+    id,
+    aliases: [vuln.id, ...(vuln.aliases ?? [])].filter((a) => a !== id),
+    source: "osv",
+    ...(typeof severity === "string"
+      ? { severity: severity.toLowerCase() }
+      : {}),
+    ...(vuln.summary ? { summary: vuln.summary.slice(0, 200) } : {}),
+  };
+}
+
+/**
+ * Advisories that affect `current` but not `target`, from OSV. `tracked` is
+ * true when any queried ecosystem knows the package at all, so an empty
+ * result can be told apart from missing coverage.
+ */
+export async function osvFixedBetween(
+  name: string,
+  current: string,
+  target: string,
+  providers: AdvisoryProviders,
+): Promise<{ advisories: Advisory[]; tracked: boolean; notes: SourceNote[] }> {
+  const pkg = providers.nameAliases[name] ?? name;
+  const byId = new Map<string, Advisory>();
+  const notes: SourceNote[] = [];
+  let tracked = false;
+  for (const ecosystem of providers.ecosystems) {
+    const source = `osv:${ecosystem}`;
+    try {
+      const [now, later] = await Promise.all([
+        queryOsv(ecosystem, pkg, current, providers),
+        queryOsv(ecosystem, pkg, target, providers),
+      ]);
+      const stillAffected = new Set(later.map(canonicalId));
+      for (const vuln of now) {
+        const id = canonicalId(vuln);
+        if (stillAffected.has(id) || byId.has(id)) continue;
+        byId.set(id, toAdvisory(vuln));
+      }
+      if (now.length > 0) {
+        tracked = true;
+      } else if (!tracked) {
+        // Nothing affects this version; the package may still be covered.
+        tracked = (await queryOsv(ecosystem, pkg, undefined, providers))
+          .length > 0;
+      }
+      notes.push({ source, ok: true });
+    } catch (error) {
+      notes.push({
+        source,
+        ok: false,
+        note: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return { advisories: [...byId.values()], tracked, notes };
+}
+
+interface GithubAdvisory {
+  ghsa_id: string;
+  cve_id?: string | null;
+  severity?: string | null;
+  summary?: string | null;
+  withdrawn_at?: string | null;
+  vulnerabilities?: { patched_versions?: string | null }[];
+}
+
+/** Versions named in a GitHub `patched_versions` string, such as ">= 1.2.3, 2.0". */
+export function patchedVersions(text: string | null | undefined): string[] {
+  if (!text || /^\s*none\s*$/i.test(text)) return [];
+  return text.split(/[,|]/).map((part) =>
+    /\d+(?:\.\d+)*[A-Za-z0-9._~+-]*/.exec(part)?.[0]
+  ).filter((v): v is string => Boolean(v));
+}
+
+/**
+ * Published GitHub advisories for the repository whose fix version lies
+ * after `current` and at or before `target`.
+ */
+export async function ghsaFixedBetween(
+  owner: string,
+  repo: string,
+  current: string,
+  target: string,
+  providers: AdvisoryProviders,
+): Promise<{ advisories: Advisory[]; note: SourceNote }> {
+  const source = "ghsa";
+  const base = providers.githubApiUrl ?? "https://api.github.com";
+  const headers: Record<string, string> = {
+    accept: "application/vnd.github+json",
+    "user-agent": "swamp-mere",
+    ...(providers.githubToken
+      ? { authorization: `Bearer ${providers.githubToken}` }
+      : {}),
+  };
+  try {
+    const all: GithubAdvisory[] = [];
+    for (let page = 1; page <= 10; page++) {
+      const json = await request(
+        `${base}/repos/${owner}/${repo}/security-advisories?state=published&per_page=100&page=${page}`,
+        providers,
+        { headers },
+      ) as GithubAdvisory[];
+      all.push(...json);
+      if (json.length < 100) break;
+    }
+    const advisories: Advisory[] = [];
+    for (const item of all) {
+      if (item.withdrawn_at) continue;
+      const fixes = (item.vulnerabilities ?? []).flatMap((v) =>
+        patchedVersions(v.patched_versions)
+      );
+      const fixedIn = fixes.find((v) =>
+        compareVersions(v, current) > 0 && compareVersions(v, target) <= 0
+      );
+      if (!fixedIn) continue;
+      advisories.push({
+        id: item.cve_id || item.ghsa_id,
+        aliases: item.cve_id ? [item.ghsa_id] : [],
+        source: "ghsa",
+        ...(item.severity ? { severity: item.severity } : {}),
+        ...(item.summary ? { summary: item.summary.slice(0, 200) } : {}),
+        fixedIn,
+      });
+    }
+    return { advisories, note: { source, ok: true } };
+  } catch (error) {
+    return {
+      advisories: [],
+      note: {
+        source,
+        ok: false,
+        note: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
+}
+
+/** Merge advisories from several sources by ID, keeping the richer record. */
+export function mergeAdvisories(lists: Advisory[][]): Advisory[] {
+  const byId = new Map<string, Advisory>();
+  for (const advisory of lists.flat()) {
+    const known = byId.get(advisory.id) ??
+      [...byId.values()].find((a) => a.aliases.includes(advisory.id));
+    if (!known) {
+      byId.set(advisory.id, { ...advisory, aliases: [...advisory.aliases] });
+      continue;
+    }
+    known.severity ??= advisory.severity;
+    known.summary ??= advisory.summary;
+    known.fixedIn ??= advisory.fixedIn;
+    for (const alias of [advisory.id, ...advisory.aliases]) {
+      if (alias !== known.id && !known.aliases.includes(alias)) {
+        known.aliases.push(alias);
+      }
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/** Classify one pending bump from every configured source. */
+export async function advisoriesForBump(
+  input: {
+    name: string;
+    current: string;
+    target: string;
+    githubRepo?: { owner: string; repo: string };
+  },
+  providers: AdvisoryProviders,
+): Promise<AdvisoryResult> {
+  const osv = await osvFixedBetween(
+    input.name,
+    input.current,
+    input.target,
+    providers,
+  );
+  const sources = [...osv.notes];
+  const lists = [osv.advisories];
+  if (input.githubRepo) {
+    const ghsa = await ghsaFixedBetween(
+      input.githubRepo.owner,
+      input.githubRepo.repo,
+      input.current,
+      input.target,
+      providers,
+    );
+    lists.push(ghsa.advisories);
+    sources.push(ghsa.note);
+  }
+  const advisories = mergeAdvisories(lists);
+  const status = advisories.length > 0
+    ? "fixed"
+    : osv.tracked
+    ? "none-known"
+    : "no-data";
+  return { status, advisories, sources };
+}
