@@ -21,6 +21,19 @@ swamp model create @jeremy/mere-pm-dev mere-pm-validation
 containing both `build.zig` and `build.zig.zon`; this keeps validation bound to
 the isolated worktree created for a workflow run.
 
+Every command runs in the `@jeremy/mere-shell` definition named by the `shell`
+global argument, with the `packages` global argument as its package list.
+`zigVersion` (default `0.17.1`) pins the exact Zig that shell installs. Mere
+builds a shell once and reuses it for as long as its package list is unchanged,
+so an unpinned `zig` would stay on whichever version the repository offered the
+first time. Before any method that runs Zig, the model runs `zig version` in the
+shell and compares it with `minimum_zig_version` in the source's
+`build.zig.zon`: the major and minor versions must match and the patch must be
+at least the minimum's. A mismatch fails the method with a result `error` that
+says so, before anything is built. When Mere moves to a new Zig release, set
+`zigVersion` in the definition's global arguments (`swamp behavior edit <name>`),
+or raise `DEFAULT_ZIG_VERSION` in this extension.
+
 ## Methods
 
 | Method         | Fixed argv                                         | Purpose                                            |
