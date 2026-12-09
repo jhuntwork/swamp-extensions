@@ -36,6 +36,9 @@ export interface AdvisoryProviders {
   requestTimeoutMs?: number;
 }
 
+const OSV_MAX_PAGES = 20;
+const GHSA_MAX_PAGES = 10;
+
 export interface OsvVuln {
   id: string;
   aliases?: string[];
@@ -43,11 +46,11 @@ export interface OsvVuln {
   database_specific?: { severity?: unknown };
 }
 
-async function request(
+async function requestWithLink(
   url: string,
   providers: AdvisoryProviders,
   init: RequestInit = {},
-): Promise<unknown> {
+): Promise<{ json: unknown; next?: string }> {
   const timeoutMs = providers.requestTimeoutMs ?? 20_000;
   const response = await providers.fetcher(url, {
     ...init,
@@ -60,7 +63,27 @@ async function request(
     await response.body?.cancel();
     throw new Error(`HTTP ${response.status} from ${new URL(url).host}`);
   }
-  return await response.json();
+  const next = /<([^>]+)>;\s*rel="next"/.exec(
+    response.headers.get("link") ?? "",
+  )?.[1];
+  return { json: await response.json(), ...(next ? { next } : {}) };
+}
+
+async function request(
+  url: string,
+  providers: AdvisoryProviders,
+  init: RequestInit = {},
+): Promise<unknown> {
+  return (await requestWithLink(url, providers, init)).json;
+}
+
+/**
+ * The version string an ecosystem expects for an upstream version. Debian
+ * orders `1.2` before `1.2-1`, and fixes usually land as `1.2-1`, so a bare
+ * upstream version would report advisories Debian already fixed in it.
+ */
+export function ecosystemVersion(ecosystem: string, version: string): string {
+  return ecosystem.startsWith("Debian") ? `${version}-1` : version;
 }
 
 /** Every OSV vulnerability that affects `version` of `name` in `ecosystem`. */
@@ -73,7 +96,7 @@ export async function queryOsv(
   const base = providers.osvBaseUrl ?? "https://api.osv.dev";
   const found: OsvVuln[] = [];
   let pageToken: string | undefined;
-  for (let page = 0; page < 20; page++) {
+  for (let page = 0; page < OSV_MAX_PAGES; page++) {
     const body = {
       package: { name, ecosystem },
       ...(version ? { version } : {}),
@@ -86,9 +109,10 @@ export async function queryOsv(
     }) as { vulns?: OsvVuln[]; next_page_token?: string };
     found.push(...(json.vulns ?? []));
     pageToken = json.next_page_token;
-    if (!pageToken) break;
+    if (!pageToken) return found;
   }
-  return found;
+  // Partial lists would understate the advisories a bump fixes.
+  throw new Error(`more than ${OSV_MAX_PAGES} pages of results for ${name}`);
 }
 
 /** The CVE ID when the record has one, else the record's own ID. */
@@ -133,8 +157,18 @@ export async function osvFixedBetween(
     const source = `osv:${ecosystem}`;
     try {
       const [now, later] = await Promise.all([
-        queryOsv(ecosystem, pkg, current, providers),
-        queryOsv(ecosystem, pkg, target, providers),
+        queryOsv(
+          ecosystem,
+          pkg,
+          ecosystemVersion(ecosystem, current),
+          providers,
+        ),
+        queryOsv(
+          ecosystem,
+          pkg,
+          ecosystemVersion(ecosystem, target),
+          providers,
+        ),
       ]);
       const stillAffected = new Set(later.map(canonicalId));
       for (const vuln of now) {
@@ -200,14 +234,20 @@ export async function ghsaFixedBetween(
   };
   try {
     const all: GithubAdvisory[] = [];
-    for (let page = 1; page <= 10; page++) {
-      const json = await request(
-        `${base}/repos/${owner}/${repo}/security-advisories?state=published&per_page=100&page=${page}`,
+    // Cursor pagination: only the Link header leads to the next page.
+    let url: string | undefined =
+      `${base}/repos/${owner}/${repo}/security-advisories?state=published&per_page=100`;
+    for (let page = 0; url; page++) {
+      if (page >= GHSA_MAX_PAGES) {
+        throw new Error(`more than ${GHSA_MAX_PAGES} pages of advisories`);
+      }
+      const reply: { json: unknown; next?: string } = await requestWithLink(
+        url,
         providers,
         { headers },
-      ) as GithubAdvisory[];
-      all.push(...json);
-      if (json.length < 100) break;
+      );
+      all.push(...reply.json as GithubAdvisory[]);
+      url = reply.next;
     }
     const advisories: Advisory[] = [];
     for (const item of all) {

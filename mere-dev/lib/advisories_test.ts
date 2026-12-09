@@ -3,6 +3,7 @@ import {
   advisoriesForBump,
   type AdvisoryProviders,
   canonicalId,
+  ecosystemVersion,
   mergeAdvisories,
   patchedVersions,
 } from "./advisories.ts";
@@ -196,4 +197,87 @@ Deno.test("a CVE reported by OSV and GitHub is merged into one advisory", () => 
   assertEquals(merged[0].fixedIn, "1.2");
   assertEquals(merged[0].summary, "s");
   assertEquals(merged[0].aliases, ["ALPINE-CVE-2026-1", "GHSA-x"]);
+});
+
+Deno.test("Debian is queried with a revision so fixes uploaded as -1 count as fixed", async () => {
+  assertEquals(ecosystemVersion("Debian:13", "2.4.1"), "2.4.1-1");
+  assertEquals(ecosystemVersion("Alpine:v3.23", "2.4.1"), "2.4.1");
+  const f = fakeFetch({
+    "Debian:13|libpcap|1.10.5": [{ id: "DEBIAN-CVE-2025-1" }],
+    "Debian:13|libpcap|1.10.5-1": [],
+  });
+  const result = await advisoriesForBump(
+    { name: "libpcap", current: "1.10.5", target: "1.10.7" },
+    providers(f, { ecosystems: ["Debian:13"] }),
+  );
+  assertEquals(result.advisories, []);
+});
+
+Deno.test("a source with more results than the page cap fails instead of truncating", async () => {
+  const endless: typeof fetch = () =>
+    Promise.resolve(Response.json({ vulns: [], next_page_token: "more" }));
+  const result = await advisoriesForBump(
+    { name: "big", current: "1", target: "2" },
+    providers(endless),
+  );
+  assertEquals(result.status, "no-data");
+  assertEquals(result.sources[0].ok, false);
+  assertEquals(result.sources[0].note, "more than 20 pages of results for big");
+});
+
+Deno.test("GitHub advisories are read across pages by following the Link header", async () => {
+  const item = (id: string) => ({
+    ghsa_id: id,
+    vulnerabilities: [{ patched_versions: "2.0" }],
+  });
+  const fetcher: typeof fetch = (input) => {
+    const url = String(input);
+    if (url.includes("/v1/query")) return Promise.resolve(Response.json({}));
+    return Promise.resolve(
+      url.includes("after=c1")
+        ? Response.json([item("GHSA-b")])
+        : Response.json([item("GHSA-a")], {
+          headers: {
+            link:
+              '<https://api.github.com/repos/o/r/security-advisories?after=c1>; rel="next"',
+          },
+        }),
+    );
+  };
+  const result = await advisoriesForBump(
+    {
+      name: "x",
+      current: "1.0",
+      target: "2.0",
+      githubRepo: { owner: "o", repo: "r" },
+    },
+    providers(fetcher),
+  );
+  assertEquals(result.advisories.map((a) => a.id), ["GHSA-a", "GHSA-b"]);
+});
+
+Deno.test("a repeating Link cursor hits the page cap and fails the source", async () => {
+  const fetcher: typeof fetch = (input) =>
+    Promise.resolve(
+      String(input).includes("/v1/query")
+        ? Response.json({})
+        : Response.json([], {
+          headers: {
+            link:
+              '<https://api.github.com/repos/o/r/security-advisories?after=c>; rel="next"',
+          },
+        }),
+    );
+  const result = await advisoriesForBump(
+    {
+      name: "x",
+      current: "1.0",
+      target: "2.0",
+      githubRepo: { owner: "o", repo: "r" },
+    },
+    providers(fetcher),
+  );
+  const ghsa = result.sources.find((s) => s.source === "ghsa")!;
+  assertEquals(ghsa.ok, false);
+  assertEquals(ghsa.note, "more than 10 pages of advisories");
 });

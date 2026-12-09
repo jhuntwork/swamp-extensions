@@ -158,7 +158,10 @@ Each record has one of three states:
 Both OSV ecosystems and GitHub lag upstream by days, so `none-known` means no
 known advisory, not none. Recipes whose package has a different name in the
 ecosystem (Debian ships `lua` as `lua5.4`) can be mapped with `nameAliases`.
-A source that fails is noted on the recipe and does not fail the scan.
+Debian is queried as `<version>-1`, because it orders `1.2` before `1.2-1` and
+usually fixes a CVE by uploading `1.2-1`. A source that fails, or returns more
+results than the page cap (20 OSV pages, 10 GitHub pages of 100), is noted on
+the recipe and does not fail the scan; its partial results are discarded.
 
 ## Testing a signed candidate in QEMU
 
