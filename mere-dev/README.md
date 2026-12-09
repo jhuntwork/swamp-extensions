@@ -163,6 +163,19 @@ usually fixes a CVE by uploading `1.2-1`. A source that fails, or returns more
 results than the page cap (20 OSV pages, 10 GitHub pages of 100), is noted on
 the recipe and does not fail the scan; its partial results are discarded.
 
+The scan also reads each recipe's scan data (`recipeBinding`, default
+`merelinux`) to put the advisories in context:
+
+- `alreadyPatched` lists advisories the bump fixes that the recipe already
+  patches. A CVE ID in a source file name counts, as in
+  `CVE-2024-58251-netstat-sanitize.patch`. They are removed from `advisories`,
+  and a recipe left with none becomes `none-known`. A patch whose name carries
+  no CVE ID is not recognized.
+- `embedded` is true when the recipe builds only `-dev` packages, as expat and
+  libevent do. Its consumers link it at their own build time, so a fix reaches
+  users only when those recipes are rebuilt, and `dependents` names them. A
+  bump of such a recipe protects no one by itself.
+
 ## Testing a signed candidate in QEMU
 
 Run `recipe-candidate-smoke` on a trusted local Mere Linux checkout with a

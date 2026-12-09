@@ -232,3 +232,123 @@ Deno.test("scanAdvisories fails when the upstream binding has no data", async ()
     "run its scanLatest first",
   );
 });
+
+Deno.test("scanAdvisories reports patched advisories and embedded recipes from the recipe binding", async () => {
+  const upstream = (name: string, current: string, latest: string) => ({
+    attributes: {
+      name,
+      currentVersion: current,
+      latestVersion: latest,
+      latestInSeries: latest,
+      isNewer: true,
+      provider: "github",
+      candidateUrl: "",
+      checkedAt: "2026-12-09T00:00:00Z",
+      durationMs: 1,
+      schemaVersion: 1,
+    },
+  });
+  const recipe = (
+    name: string,
+    packages: string[],
+    depends: string[],
+    sources: string[],
+  ) => ({
+    attributes: {
+      name,
+      depends,
+      packages: packages.map((pkg) => ({ name: pkg })),
+      sources: sources.map((url) => ({ url })),
+    },
+  });
+  const written: Record<string, Record<string, unknown>> = {};
+  const fetcher: typeof fetch = (input, init) => {
+    if (!String(input).includes("/v1/query")) {
+      return Promise.resolve(Response.json([]));
+    }
+    const body = JSON.parse(String(init?.body));
+    const affected = body.version === "1.0" &&
+      ["busybox", "expat"].includes(body.package.name);
+    return Promise.resolve(Response.json({
+      vulns: affected
+        ? [{ id: "ALPINE-CVE-2024-1001" }, { id: "ALPINE-CVE-2024-1002" }]
+        : body.version
+        ? []
+        : [{ id: "ALPINE-CVE-2020-1" }],
+    }));
+  };
+  const context = {
+    signal: new AbortController().signal,
+    globalArgs: { githubToken: "t", anityaBaseUrl: "https://example.org" },
+    fetcher,
+    readModelData: (binding: string) =>
+      Promise.resolve(
+        binding === "recipes"
+          ? [
+            recipe("busybox", ["busybox"], [], ["CVE-2024-1001-fix.patch"]),
+            recipe("expat", ["expat-dev"], [], []),
+            recipe("dbus", ["dbus"], ["expat-dev"], []),
+          ]
+          : [
+            upstream("busybox", "1.0", "1.1"),
+            upstream("expat", "1.0", "1.1"),
+          ],
+      ),
+    writeResource: (
+      _spec: string,
+      name: string,
+      data: Record<string, unknown>,
+    ) => {
+      written[name] = data;
+      return Promise.resolve({ name });
+    },
+  };
+  // deno-lint-ignore no-explicit-any
+  const method = (model.methods as any).scanAdvisories;
+  await method.execute(
+    method.arguments.parse({
+      ecosystems: ["Alpine:v3.23"],
+      recipeBinding: "recipes",
+    }),
+    context,
+  );
+  const busybox = written["advisory-busybox"];
+  assertEquals(busybox.alreadyPatched, ["CVE-2024-1001"]);
+  assertEquals(
+    (busybox.advisories as { id: string }[]).map((a) => a.id),
+    ["CVE-2024-1002"],
+  );
+  assertEquals(busybox.embedded, false);
+  const expat = written["advisory-expat"];
+  assertEquals(expat.embedded, true);
+  assertEquals(expat.dependents, ["dbus"]);
+});
+
+Deno.test("scanAdvisories fails when the recipe binding has no data", async () => {
+  // deno-lint-ignore no-explicit-any
+  const method = (model.methods as any).scanAdvisories;
+  const attributes = {
+    name: "x",
+    currentVersion: "1",
+    latestVersion: "2",
+    isNewer: true,
+    provider: "github",
+    checkedAt: "2026-12-09T00:00:00Z",
+    durationMs: 1,
+    schemaVersion: 1,
+  };
+  await assertRejects(
+    () =>
+      method.execute(method.arguments.parse({}), {
+        signal: new AbortController().signal,
+        globalArgs: { githubToken: "t", anityaBaseUrl: "https://example.org" },
+        readModelData: (binding: string) =>
+          Promise.resolve(
+            binding === "merelinux-upstream" ? [{ attributes }] : [],
+          ),
+        writeResource: () => Promise.reject(new Error("unexpected")),
+      }),
+    Error,
+    "run its scan first",
+  );
+});

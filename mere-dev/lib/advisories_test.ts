@@ -2,10 +2,14 @@ import { assertEquals } from "./assert_test.ts";
 import {
   advisoriesForBump,
   type AdvisoryProviders,
+  type AdvisoryResult,
+  applyRecipeContext,
   canonicalId,
   ecosystemVersion,
   mergeAdvisories,
+  patchedCves,
   patchedVersions,
+  type RecipeContext,
 } from "./advisories.ts";
 
 type Vuln = { id: string; aliases?: string[]; summary?: string };
@@ -332,4 +336,119 @@ Deno.test("OSV results are read across pages with the page token", async () => {
     "CVE-2026-1",
     "CVE-2026-2",
   ]);
+});
+
+const recipe = (
+  name: string,
+  packages: string[],
+  depends: string[] = [],
+  sources: string[] = [],
+): RecipeContext => ({
+  name,
+  depends,
+  packages: packages.map((pkg) => ({ name: pkg })),
+  sources: sources.map((url) => ({ url })),
+});
+
+const advisory = (id: string, aliases: string[] = []) => ({
+  id,
+  aliases,
+  source: "osv" as const,
+});
+
+const fixed = (...ids: string[]): AdvisoryResult => ({
+  status: "fixed",
+  advisories: ids.map((id) => advisory(id)),
+  sources: [],
+});
+
+Deno.test("patchedCves reads CVE IDs from source names and URLs, case-insensitively", () => {
+  assertEquals(
+    patchedCves([
+      { url: "CVE-2024-58251-netstat-sanitize.patch" },
+      { url: "https://example.org/fix-cve-2023-42366-awk.patch" },
+      { url: "CVE-2024-58251-again.patch" },
+      { url: "https://example.org/busybox-1.37.0.tar.bz2" },
+    ]),
+    ["CVE-2023-42366", "CVE-2024-58251"],
+  );
+});
+
+Deno.test("advisories the recipe already patches are reported apart and not counted", () => {
+  const busybox = recipe("busybox", ["busybox"], [], [
+    "https://busybox.net/busybox-1.37.0.tar.bz2",
+    "CVE-2024-58251-netstat-sanitize.patch",
+  ]);
+  const result = applyRecipeContext(
+    fixed("CVE-2024-58251", "CVE-2025-46394"),
+    busybox,
+    [busybox],
+  );
+  assertEquals(result.status, "fixed");
+  assertEquals(result.advisories.map((a) => a.id), ["CVE-2025-46394"]);
+  assertEquals(result.alreadyPatched, ["CVE-2024-58251"]);
+});
+
+Deno.test("when the recipe patches everything the bump fixes, nothing is left to fix", () => {
+  const busybox = recipe("busybox", ["busybox"], [], ["CVE-2024-58251.patch"]);
+  const result = applyRecipeContext(fixed("CVE-2024-58251"), busybox, [
+    busybox,
+  ]);
+  assertEquals(result.status, "none-known");
+  assertEquals(result.advisories, []);
+  assertEquals(result.alreadyPatched, ["CVE-2024-58251"]);
+});
+
+Deno.test("a patched CVE is matched through an advisory's aliases too", () => {
+  const library = recipe("lib", ["lib"], [], ["CVE-2026-1001-fix.patch"]);
+  const result = applyRecipeContext(
+    {
+      status: "fixed",
+      advisories: [advisory("GHSA-aaaa-bbbb-cccc", ["CVE-2026-1001"])],
+      sources: [],
+    },
+    library,
+    [library],
+  );
+  assertEquals(result.advisories, []);
+  assertEquals(result.alreadyPatched, ["GHSA-aaaa-bbbb-cccc"]);
+});
+
+Deno.test("a no-data result stays no-data", () => {
+  const result = applyRecipeContext(
+    { status: "no-data", advisories: [], sources: [] },
+    recipe("x", ["x"]),
+    [],
+  );
+  assertEquals(result.status, "no-data");
+});
+
+Deno.test("a recipe that ships only -dev packages is embedded, with its dependents", () => {
+  const expat = recipe("expat", ["expat-dev"]);
+  const recipes = [
+    expat,
+    recipe("dbus", ["dbus", "libdbus"], ["expat-dev", "llvm"]),
+    recipe("fontconfig", ["fontconfig"], ["expat-dev"]),
+    recipe("zlib", ["zlib"], ["llvm"]),
+  ];
+  const result = applyRecipeContext(fixed("CVE-2026-2"), expat, recipes);
+  assertEquals(result.embedded, true);
+  assertEquals(result.dependents, ["dbus", "fontconfig"]);
+});
+
+Deno.test("a recipe with a runtime package is not embedded", () => {
+  const pcre2 = recipe("pcre2", ["pcre2", "pcre2-dev"]);
+  const result = applyRecipeContext(fixed("CVE-2026-3"), pcre2, [
+    pcre2,
+    recipe("glib", ["glib"], ["pcre2-dev"]),
+  ]);
+  assertEquals(result.embedded, false);
+  assertEquals(result.dependents, []);
+});
+
+Deno.test("without a recipe record nothing is filtered and nothing is embedded", () => {
+  const result = applyRecipeContext(fixed("CVE-2026-4"), undefined, []);
+  assertEquals(result.advisories.map((a) => a.id), ["CVE-2026-4"]);
+  assertEquals(result.alreadyPatched, []);
+  assertEquals(result.embedded, false);
 });
