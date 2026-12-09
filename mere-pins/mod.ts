@@ -34,6 +34,7 @@ const VersionSchema = z.string().regex(
   "a Mere version is MAJOR.MINOR.PATCH",
 );
 
+/** An approved Mere release, written by `bump` and read by tracking definitions. */
 export const ApprovedSchema = z.object({
   version: VersionSchema,
   sha256: z.record(z.string(), z.string().regex(/^[0-9a-f]{64}$/)).describe(
@@ -46,6 +47,7 @@ export const ApprovedSchema = z.object({
     built: z.boolean(),
   }),
 });
+/** An approved Mere release. */
 export type Approved = z.infer<typeof ApprovedSchema>;
 
 const BehaviorPinSchema = z.object({
@@ -55,6 +57,7 @@ const BehaviorPinSchema = z.object({
   ),
 });
 
+/** What `check` reports: latest and approved releases and each behavior's last-used version. */
 export const PinReportSchema = z.object({
   latest: z.string(),
   approved: z.string().optional(),
@@ -64,6 +67,7 @@ export const PinReportSchema = z.object({
   behaviors: z.array(BehaviorPinSchema),
   checkedAt: z.string(),
 });
+/** A pin report written by `check`. */
 export type PinReport = z.infer<typeof PinReportSchema>;
 
 /** Compares MAJOR.MINOR.PATCH versions. */
@@ -145,6 +149,7 @@ async function git(args: string[], signal?: AbortSignal): Promise<string> {
   return new TextDecoder().decode(out.stdout).trim();
 }
 
+/** The `@jeremy/mere-pins` behavior type: `check` and `bump`. */
 export const model = {
   type: "@jeremy/mere-pins",
   version: "2026.12.09.1",
