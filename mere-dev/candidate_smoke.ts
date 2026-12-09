@@ -3,6 +3,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { z } from "npm:zod@4.1.12";
+import { parseFingerprint } from "./lib/build.ts";
 import { runCommand } from "./lib/runner.ts";
 
 const absolute = z.string().startsWith("/");
@@ -398,9 +399,8 @@ async function prepareDependencyMirror(
     }
     await Deno.copyFile(built.publicKey, key);
     await mere("deps-key", ["dev", "key", "fingerprint", key]);
-    const fingerprint = sha.parse(
-      (await Deno.readTextFile(join(attempt, "deps-key.stdout.log"))).trim()
-        .split(/\s+/).at(-1),
+    const fingerprint = parseFingerprint(
+      await Deno.readTextFile(join(attempt, "deps-key.stdout.log")),
     );
     const config = join(mereDir, "config.kdl");
     // Only use the official config bootstrapped by the verified Mere binary.

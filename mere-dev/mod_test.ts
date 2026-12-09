@@ -262,6 +262,58 @@ Deno.test("validate records the result and succeeds when mere accepts the recipe
   }
 });
 
+Deno.test("a root that store init leaves without config or key is an error, never fetched", async () => {
+  const f = await fixture("exit 0");
+  try {
+    await Deno.remove(join(f.root, "mere", "config.kdl"));
+    await Deno.remove(join(f.root, "mere", "keys", "mere.pub"));
+    let fetched = false;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      fetched = true;
+      return Promise.reject(new Error("must not fetch"));
+    };
+    try {
+      await assertRejects(
+        () =>
+          f.run(() =>
+            exec("validate")(
+              { recipe: "core/demo", checkoutPath: f.checkout },
+              f.context,
+            )
+          ),
+        Error,
+        "store init did not install config.kdl and keys/mere.pub",
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    assertEquals(fetched, false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+Deno.test("a complete root is not re-initialized", async () => {
+  const log = await Deno.makeTempFile({ prefix: "mere-calls-" });
+  const f = await fixture(`echo "$@" >> '${log}'; exit 0`);
+  try {
+    await f.run(() =>
+      exec("validate")(
+        { recipe: "core/demo", checkoutPath: f.checkout },
+        f.context,
+      )
+    );
+    const calls = (await Deno.readTextFile(log)).trim().split("\n");
+    assertEquals(calls.length, 1);
+    assertEquals(calls[0].includes("store init"), false);
+    assertEquals(calls[0].includes("dev validate"), true);
+  } finally {
+    await Deno.remove(log);
+    await f.cleanup();
+  }
+});
+
 Deno.test("validate records the rejection and then throws, so the step fails", async () => {
   const f = await fixture('echo "error: version is required" >&2; exit 1');
   try {

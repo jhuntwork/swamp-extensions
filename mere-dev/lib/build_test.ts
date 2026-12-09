@@ -1,6 +1,15 @@
-import { assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
+import {
+  assertEquals,
+  assertRejects,
+  assertThrows,
+} from "jsr:@std/assert@1.0.19";
 import { join } from "node:path";
-import { diagnose, findOutputDir, listOutputs } from "./build.ts";
+import {
+  diagnose,
+  findOutputDir,
+  listOutputs,
+  parseFingerprint,
+} from "./build.ts";
 
 const HASH = "a".repeat(64);
 
@@ -85,4 +94,26 @@ Deno.test("diagnose names the failing phase and mere's first error", () => {
     errorLine: "error: blake3 mismatch for x",
   });
   assertEquals(diagnose(""), { failingPhase: "", errorLine: "" });
+});
+
+Deno.test("parseFingerprint reads the one line mere prints and nothing looser", () => {
+  const fingerprint = "f".repeat(64);
+  assertEquals(
+    parseFingerprint(`  fingerprint: ${fingerprint}\n`),
+    fingerprint,
+  );
+  assertEquals(parseFingerprint(`fingerprint: ${fingerprint}`), fingerprint);
+  for (
+    const bad of [
+      "",
+      fingerprint,
+      `fingerprint: ${"F".repeat(64)}`,
+      `fingerprint: ${"f".repeat(63)}`,
+      `fingerprint: ${fingerprint} extra`,
+      `warning: x\nfingerprint: ${fingerprint}`,
+      `key ${fingerprint}`,
+    ]
+  ) {
+    assertThrows(() => parseFingerprint(bad), Error, "Unexpected mere dev key");
+  }
 });
