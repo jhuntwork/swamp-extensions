@@ -6,6 +6,7 @@ import {
 import {
   DEFAULT_ZIG_VERSION,
   DEV_PACKAGES,
+  failedStep,
   fixedArgv,
   minimumZigVersion,
   model,
@@ -91,6 +92,7 @@ Deno.test("the failing test is named, not the stderr noise attached to it", () =
       reason: "failed",
     }],
     errors: [],
+    failedSteps: ["run test"],
   });
 });
 
@@ -494,4 +496,56 @@ Deno.test("a method that cannot run logs why", async () => {
     done.fields?.error,
     "the shell has Zig 0.16.0 but build.zig.zon needs 0.17.0 (same minor release, at least that patch); set the zigVersion global argument",
   );
+});
+
+// Trimmed from the real output of Mere's main after a change lowered a file's
+// error-drop count: the check printed its finding without an error: prefix,
+// so the step's own name is the only pointer to what failed.
+const ZIG_CHECK_FAILED =
+  `./src/dinit.zig: 7 error-dropping sites, down from 8; lock it in with 'zig build update-error-drops'
+test
++- run exe error_drops failure
+error: process exited with code 1
+failed command: ./.zig-cache/o/b5eb/error_drops check ./src ./src/tools/error_drops.baseline
+
+Build Summary: 53/55 steps succeeded (1 failed); 1029/1036 tests passed (7 skipped)
+test transitive failure
++- run test 980 pass, 7 skip (987 total) 43s MaxRSS:63M
+|  +- compile test debug native success 12s MaxRSS:387M
++- run exe error_drops failure
+`;
+
+Deno.test("a failed build step is named even when its message is not an error: line", () => {
+  const report = parseZigTestOutput(ZIG_CHECK_FAILED);
+  assertEquals(report.failedSteps, ["run exe error_drops"]);
+  assertEquals(report.failures, []);
+});
+
+Deno.test("only steps that failed themselves are named", () => {
+  assertEquals(failedStep("test transitive failure"), undefined);
+  assertEquals(
+    failedStep("+- run test 980 pass, 7 skip (987 total) 43s"),
+    undefined,
+  );
+  assertEquals(
+    failedStep("|  +- compile test debug native success 12s MaxRSS:387M"),
+    undefined,
+  );
+  assertEquals(
+    failedStep("+- run test 979 pass, 7 skip, 1 fail (987 total)"),
+    "run test",
+  );
+  assertEquals(
+    failedStep("+- run test 986 pass (986 total); 2 leaks"),
+    "run test",
+  );
+  assertEquals(
+    failedStep("|  +- compile test debug native 3 errors"),
+    "compile test debug native",
+  );
+  assertEquals(
+    failedStep("+- run exe error_drops failure"),
+    "run exe error_drops",
+  );
+  assertEquals(failedStep("+- run exe noisy stderr"), "run exe noisy");
 });

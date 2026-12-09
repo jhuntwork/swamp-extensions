@@ -31,8 +31,9 @@ shell and compares it with `minimum_zig_version` in the source's
 `build.zig.zon`: the major and minor versions must match and the patch must be
 at least the minimum's. A mismatch fails the method with a result `error` that
 says so, before anything is built. When Mere moves to a new Zig release, set
-`zigVersion` in the definition's global arguments (`swamp behavior edit <name>`),
-or raise `DEFAULT_ZIG_VERSION` in this extension.
+`zigVersion` in the definition's global arguments
+(`swamp behavior edit <name>`), or raise `DEFAULT_ZIG_VERSION` in this
+extension.
 
 ## Methods
 
@@ -60,6 +61,10 @@ build prints its failures and summary last.
   failure paths (for example `dinitctl restart failed for 'worker'`).
 - `errors`: other top-level error lines, such as compile errors or a failed
   check step.
+- `failedSteps`: the build steps Zig's summary marks as failed, such as
+  `run exe error_drops` or `compile test debug native`. This names a failed step
+  even when the step's own message does not start with `error:`. Steps that
+  failed only because one they depend on did are left out.
 - `buildSummary`: the `Build Summary:` line.
 - `rerun` and `flakyTests`: when tests failed, the suite is run once more. The
   rerun's exit code, failures and summary are recorded, and tests that failed

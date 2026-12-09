@@ -161,12 +161,14 @@ const TestRunReportSchema = z.object({
   buildSummary: z.string().optional(),
   failures: z.array(TestFailureSchema),
   errors: z.array(z.string()),
+  failedSteps: z.array(z.string()).optional(),
   error: z.string().optional(),
 });
 const TestResultSchema = CommandResultSchema.extend({
   buildSummary: z.string().optional(),
   failures: z.array(TestFailureSchema).optional(),
   errors: z.array(z.string()).optional(),
+  failedSteps: z.array(z.string()).optional(),
   rerun: TestRunReportSchema.optional(),
   flakyTests: z.array(z.string()).optional(),
 });
@@ -211,7 +213,36 @@ export type ZigTestReport = {
   failures: TestFailure[];
   /** Other top-level error lines, such as compile errors or a failed check step. */
   errors: string[];
+  /**
+   * Build steps the summary tree marks as failed, such as `run exe error_drops`
+   * or `compile test debug native`. Steps that failed only because a step
+   * they depend on did ("transitive failure") are left out.
+   */
+  failedSteps: string[];
 };
+
+/**
+ * The name of the build step a summary-tree line marks as failed, or
+ * undefined. Zig ends a failed step's line with "N errors" (compile errors),
+ * test counts that include failures, crashes, timeouts, leaks or error logs,
+ * "failure", or "stderr".
+ */
+export function failedStep(line: string): string | undefined {
+  const entry = line.replace(/^[|+\- ]*/, "");
+  if (/ transitive failure$/.test(entry)) return undefined;
+  const plain = / (failure|stderr)$/.exec(entry);
+  if (plain) return entry.slice(0, plain.index);
+  const compile = / \d+ errors$/.exec(entry);
+  if (compile) return entry.slice(0, compile.index);
+  const tests = / \d+ pass\b/.exec(entry);
+  if (
+    tests &&
+    /\b\d+ (fail|crash|timeout|leaks|error logs)\b/.test(
+      entry.slice(tests.index),
+    )
+  ) return entry.slice(0, tests.index);
+  return undefined;
+}
 
 const MAX_REPORTED_ERRORS = 50;
 
@@ -227,8 +258,13 @@ const MAX_REPORTED_ERRORS = 50;
  * `error: '...'` line identifies the failure.
  */
 export function parseZigTestOutput(text: string): ZigTestReport {
-  const report: ZigTestReport = { failures: [], errors: [] };
+  const report: ZigTestReport = { failures: [], errors: [], failedSteps: [] };
   for (const line of text.split("\n")) {
+    const step = failedStep(line);
+    if (step !== undefined) {
+      if (!report.failedSteps.includes(step)) report.failedSteps.push(step);
+      continue;
+    }
     if (line.startsWith("Build Summary: ")) {
       report.buildSummary = line.slice("Build Summary: ".length).trim();
       continue;
@@ -425,6 +461,7 @@ async function withTestReport(
     ...(first.buildSummary ? { buildSummary: first.buildSummary } : {}),
     failures: first.failures,
     errors: first.errors,
+    failedSteps: first.failedSteps,
   };
   if (output.success || first.failures.length === 0) return report;
 
@@ -459,6 +496,7 @@ async function withTestReport(
       ...(second.buildSummary ? { buildSummary: second.buildSummary } : {}),
       failures: second.failures,
       errors: second.errors,
+      failedSteps: second.failedSteps,
     },
     flakyTests: rerunCompleted
       ? [...new Set(first.failures.map((f) => f.test))].filter((name) =>
@@ -524,6 +562,9 @@ function logCompletion(
       ...(result.error ? { error: result.error } : {}),
       ...(result.buildSummary ? { buildSummary: result.buildSummary } : {}),
       ...(failures ? { failingTests: failures.map((f) => f.test) } : {}),
+      ...((result.failedSteps as string[] | undefined)?.length
+        ? { failedSteps: result.failedSteps }
+        : {}),
       ...(flaky?.length ? { flakyTests: flaky } : {}),
     },
   );
@@ -532,7 +573,7 @@ function logCompletion(
 /** Source-tree validation for the Mere package manager itself. */
 export const model = {
   type: "@jeremy/mere-pm-dev",
-  version: "2026.12.09.3",
+  version: "2026.12.09.4",
   description:
     "Build and validate an explicit Mere package-manager source tree using fixed Zig commands run in a Mere shell namespace.",
   globalArguments: GlobalArgsSchema,
@@ -628,6 +669,14 @@ export const model = {
       toVersion: "2026.12.09.3",
       description:
         "Log each method's outcome on completion. Global arguments unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2026.12.09.4",
+      description:
+        "test-result records the build steps that failed, so a failed check step is named even when its own message is not an error: line. Global arguments unchanged.",
       upgradeAttributes: (
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
