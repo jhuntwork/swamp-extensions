@@ -72,7 +72,7 @@ error: 'hash.test.probe: deliberately failing' failed:
        dinitctl restart failed for 'worker'
        expected noise from a passing test
        expected 1, found 2
-       /home/jeremy/mere-failprobe/src/hash.zig:1260:5: 0x2453570 in test.probe: deliberately failing (all_tests.zig)
+       /home/user/mere/src/hash.zig:1260:5: 0x2453570 in test.probe: deliberately failing (all_tests.zig)
            try std.testing.expectEqual(@as(u32, 1), 2);
            ^
 failed command: cd . && ./.zig-cache/o/3491dd7bea15440af26e73205d1d1cd4/test --cache-dir=./.zig-cache --seed=0x36c0327a --listen=-
@@ -130,9 +130,17 @@ async function runTestMethod(
       ? { ok: false, error: { message: "shell unavailable" } }
       : { ok: true, resources: [{ attributes: reply }] };
   });
+  const logs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+  const logger = {
+    info: (message: string, fields?: Record<string, unknown>) =>
+      logs.push({ message, fields }),
+    error: (message: string, fields?: Record<string, unknown>) =>
+      logs.push({ message, fields }),
+  };
   try {
     await model.methods.test.execute({ sourcePath: source }, {
       ...context,
+      logger,
       writeResource: (
         _name: string,
         _key: string,
@@ -146,7 +154,7 @@ async function runTestMethod(
     await Deno.remove(source, { recursive: true });
   }
   assertEquals(written.length, 1);
-  return { calls, result: written[0] };
+  return { calls, result: written[0], logs };
 }
 
 const failedRun = {
@@ -458,4 +466,32 @@ Deno.test("a rerun that cannot start keeps the first run's failures", async () =
   const rerun = result.rerun as Record<string, unknown>;
   assertEquals(rerun.success, false);
   assertEquals(rerun.error, "mere-shell mere-shell-pm: shell unavailable");
+});
+
+Deno.test("the outcome is logged on completion, naming failing tests", async () => {
+  const { logs } = await runTestMethod([failedRun, failedRun]);
+  const done = logs.at(-1)!;
+  assertEquals(
+    done.message,
+    "{method} finished: success={success} exit={exitCode} in {durationMs} ms",
+  );
+  assertEquals(done.fields?.method, "test");
+  assertEquals(done.fields?.success, false);
+  assertEquals(done.fields?.exitCode, 1);
+  assertEquals(done.fields?.failingTests, [
+    "hash.test.probe: deliberately failing",
+  ]);
+});
+
+Deno.test("a method that cannot run logs why", async () => {
+  const { logs } = await runTestMethod(
+    [zigVersionReply("0.16.0")],
+    zon17,
+  );
+  const done = logs.at(-1)!;
+  assertEquals(done.message, "{method} could not run: {error}");
+  assertEquals(
+    done.fields?.error,
+    "the shell has Zig 0.16.0 but build.zig.zon needs 0.17.0 (same minor release, at least that patch); set the zigVersion global argument",
+  );
 });

@@ -9,6 +9,7 @@ import {
   model,
   parseSHA256SUMS,
   profileKdl,
+  writeProfileKdl,
   isUnreachablePath,
   requireReachableWorkdir,
   resolveMereRoot,
@@ -230,5 +231,25 @@ Deno.test("a directory under the home is accepted", async () => {
     await requireReachableWorkdir(dir);
   } finally {
     await Deno.remove(dir);
+  }
+});
+
+Deno.test("concurrent runs with different packages write separate profiles", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const lists = [["zig"], [{ name: "zig", version: "0.17.1" }], ["make"]];
+    const paths = await Promise.all(
+      [...lists, ...lists].map((packages) => writeProfileKdl(dir, packages)),
+    );
+    assertEquals(new Set(paths).size, 3);
+    for (const [i, packages] of lists.entries()) {
+      assertEquals(paths[i], paths[i + 3]);
+      assertEquals(await Deno.readTextFile(paths[i]), profileKdl(packages));
+    }
+    const left = [];
+    for await (const entry of Deno.readDir(dir)) left.push(entry.name);
+    assertEquals(left.filter((name) => name.endsWith(".tmp")), []);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
   }
 });

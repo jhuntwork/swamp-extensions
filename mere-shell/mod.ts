@@ -327,13 +327,29 @@ export function profileKdl(packages: PackageSpec[]): string {
   return `profile {\n${packageLines}\n}\n`;
 }
 
-async function writeProfileKdl(
+/**
+ * Write the profile for `packages` to a file named after its content, and
+ * return the path. Runs with different package lists never share a file, so
+ * concurrent runs cannot build each other's shell; runs with the same list
+ * write the same bytes. The file is written beside its final name and renamed
+ * into place, so a reader never sees it half-written.
+ */
+export async function writeProfileKdl(
   dir: string,
   packages: PackageSpec[],
 ): Promise<string> {
   await Deno.mkdir(dir, { recursive: true });
-  const profilePath = `${dir}/profile.kdl`;
-  await Deno.writeTextFile(profilePath, profileKdl(packages));
+  const text = profileKdl(packages);
+  const digest = await sha256Hex(new TextEncoder().encode(text));
+  const profilePath = `${dir}/profile-${digest.slice(0, 16)}.kdl`;
+  const staging = `${profilePath}.${crypto.randomUUID()}.tmp`;
+  try {
+    await Deno.writeTextFile(staging, text);
+    await Deno.rename(staging, profilePath);
+  } catch (error) {
+    await Deno.remove(staging).catch(() => {});
+    throw error;
+  }
   return profilePath;
 }
 
@@ -361,7 +377,7 @@ export function truncate(
 /** Swamp model definition for verified, cancellable Mere shell execution. */
 export const model = {
   type: "@jeremy/mere-shell",
-  version: "2026.12.09.1",
+  version: "2026.12.09.2",
   description:
     "Execute typed argv inside a verified, cancellable Mere Linux shell namespace.",
   globalArguments: GlobalArgsSchema,
@@ -421,6 +437,13 @@ export const model = {
     toVersion: "2026.12.09.1",
     description:
       "Accept { name, version } package entries that pin an exact version, and keep the end of capped output. Global arguments unchanged.",
+    upgradeAttributes: (
+      old: Record<string, unknown>,
+    ): Record<string, unknown> => old,
+  }, {
+    toVersion: "2026.12.09.2",
+    description:
+      "Write each package list's profile to its own content-named file, so concurrent runs cannot build each other's shell. Global arguments unchanged.",
     upgradeAttributes: (
       old: Record<string, unknown>,
     ): Record<string, unknown> => old,
