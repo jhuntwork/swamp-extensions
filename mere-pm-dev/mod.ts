@@ -97,6 +97,23 @@ const CommandResultSchema = z.object({
   error: z.string().optional(),
 });
 
+const TestFailureSchema = z.object({ test: z.string(), reason: z.string() });
+const TestRunReportSchema = z.object({
+  exitCode: z.number(),
+  success: z.boolean(),
+  durationMs: z.number(),
+  buildSummary: z.string().optional(),
+  failures: z.array(TestFailureSchema),
+  errors: z.array(z.string()),
+});
+const TestResultSchema = CommandResultSchema.extend({
+  buildSummary: z.string().optional(),
+  failures: z.array(TestFailureSchema).optional(),
+  errors: z.array(z.string()).optional(),
+  rerun: TestRunReportSchema.optional(),
+  flakyTests: z.array(z.string()).optional(),
+});
+
 const BuildResultSchema = CommandResultSchema.extend({
   binaryPath: z.string(),
 });
@@ -104,19 +121,75 @@ const BaselineBuildResultSchema = BuildResultSchema.extend({
   baseline: z.literal(true),
 });
 
-/** Truncate UTF-8 output while reporting whether the capture was capped. */
+/**
+ * Truncate UTF-8 output while reporting whether the capture was capped. The
+ * start and the end are both kept: a build prints its failures and summary
+ * last, so keeping only the start would drop them.
+ */
 export function truncate(
   text: string,
   maxBytes = MAX_OUTPUT_BYTES,
 ): { text: string; truncated: boolean } {
   const bytes = new TextEncoder().encode(text);
   if (bytes.length <= maxBytes) return { text, truncated: false };
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const head = Math.floor(maxBytes / 2);
+  const tail = maxBytes - head;
   return {
-    text: new TextDecoder("utf-8", { fatal: false }).decode(
-      bytes.slice(0, maxBytes),
-    ) + "\n... [truncated]",
+    text: decoder.decode(bytes.slice(0, head)) +
+      `\n... [${bytes.length - maxBytes} bytes truncated] ...\n` +
+      decoder.decode(bytes.slice(bytes.length - tail)),
     truncated: true,
   };
+}
+
+/** One test the Zig build runner reported as not passing. */
+export type TestFailure = { test: string; reason: string };
+
+/** What a `zig build test` run's output says about why it failed. */
+export type ZigTestReport = {
+  /** The `Build Summary:` line, without the prefix. */
+  buildSummary?: string;
+  /** Tests that failed, crashed, leaked, logged errors or timed out. */
+  failures: TestFailure[];
+  /** Other top-level error lines, such as compile errors or a failed check step. */
+  errors: string[];
+};
+
+const MAX_REPORTED_ERRORS = 50;
+
+/**
+ * Read the failing tests out of Zig 0.17 build-runner output.
+ *
+ * The runner reports each test that does not pass on a line of its own,
+ * `error: '<test name>' <outcome>`, where the outcome is `failed`, `errored`,
+ * `leaked N allocations`, `logged N errors`, `timed out after ...` or how the
+ * process terminated. The lines after it, indented, are everything the test
+ * binary wrote to stderr up to that point. That includes messages printed on
+ * purpose by other, passing tests that exercise failure paths, so only the
+ * `error: '...'` line identifies the failure.
+ */
+export function parseZigTestOutput(text: string): ZigTestReport {
+  const report: ZigTestReport = { failures: [], errors: [] };
+  for (const line of text.split("\n")) {
+    if (line.startsWith("Build Summary: ")) {
+      report.buildSummary = line.slice("Build Summary: ".length).trim();
+      continue;
+    }
+    const failure = /^error: '(.+?)' (.+)$/.exec(line);
+    if (failure) {
+      const reason = failure[2].replace(/( with stderr)?:$/, "").trim();
+      report.failures.push({ test: failure[1], reason });
+      continue;
+    }
+    if (
+      report.errors.length < MAX_REPORTED_ERRORS &&
+      (/^error: /.test(line) || /^\S[^:]*:\d+:\d+: error: /.test(line))
+    ) {
+      report.errors.push(line);
+    }
+  }
+  return report;
 }
 
 /** Return the stable resource spec and instance identity for one method result. */
@@ -237,6 +310,9 @@ async function execute(
     output,
     Math.round(performance.now() - start),
   );
+  if (method === "test") {
+    return await withTestReport(result, output, sourcePath, argv, context);
+  }
   if (method === "build" || method === "releaseBuild") {
     return {
       ...result,
@@ -245,6 +321,51 @@ async function execute(
     };
   }
   return result;
+}
+
+/**
+ * Add the failing tests to a test result. When tests failed, run the suite
+ * once more and record that run too: a test that fails and then passes with
+ * nothing changed is listed in `flakyTests`. The rerun is evidence only;
+ * `success` and `exitCode` stay those of the first run.
+ */
+async function withTestReport(
+  result: Record<string, unknown>,
+  output: ShellResult,
+  sourcePath: string,
+  argv: string[],
+  context: ModelContext,
+): Promise<Record<string, unknown>> {
+  const first = parseZigTestOutput(output.stderr + "\n" + output.stdout);
+  const report: Record<string, unknown> = {
+    ...result,
+    ...(first.buildSummary ? { buildSummary: first.buildSummary } : {}),
+    failures: first.failures,
+    errors: first.errors,
+  };
+  if (output.success || first.failures.length === 0) return report;
+
+  const start = performance.now();
+  const again = await runInShell(argv, sourcePath, context);
+  const second = parseZigTestOutput(again.stderr + "\n" + again.stdout);
+  const stillFailing = new Set(second.failures.map((f) => f.test));
+  const rerunCompleted = again.success || second.failures.length > 0;
+  return {
+    ...report,
+    rerun: {
+      exitCode: again.exitCode,
+      success: again.success,
+      durationMs: Math.round(performance.now() - start),
+      ...(second.buildSummary ? { buildSummary: second.buildSummary } : {}),
+      failures: second.failures,
+      errors: second.errors,
+    },
+    flakyTests: rerunCompleted
+      ? [...new Set(first.failures.map((f) => f.test))].filter((name) =>
+        !stillFailing.has(name)
+      )
+      : [],
+  };
 }
 
 async function executeAndStore(
@@ -283,7 +404,7 @@ async function executeAndStore(
 /** Source-tree validation for the Mere package manager itself. */
 export const model = {
   type: "@jeremy/mere-pm-dev",
-  version: "2026.11.13.4",
+  version: "2026.12.09.1",
   description:
     "Build and validate an explicit Mere package-manager source tree using fixed Zig commands run in a Mere shell namespace.",
   globalArguments: GlobalArgsSchema,
@@ -356,6 +477,14 @@ export const model = {
         ...old,
       }),
     },
+    {
+      toVersion: "2026.12.09.1",
+      description:
+        "test-result names failing tests, reruns a failed suite once to tell flaky tests apart, and truncation keeps the end of the output. Global arguments unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
   ],
   resources: {
     "fmt-result": {
@@ -371,8 +500,9 @@ export const model = {
       garbageCollection: 20,
     },
     "test-result": {
-      description: "Mere package-manager test result",
-      schema: CommandResultSchema,
+      description:
+        "Mere package-manager test result, with the failing tests named and, after a failure, one rerun",
+      schema: TestResultSchema,
       lifetime: "infinite" as const,
       garbageCollection: 20,
     },
@@ -410,7 +540,7 @@ export const model = {
     },
     test: {
       description:
-        "Run the full Mere package-manager test suite with fixed argv `zig build test --summary all`.",
+        "Run the full Mere package-manager test suite with fixed argv `zig build test --summary all`. The result names each failing test; after a failure the suite is run once more and tests that then pass are listed as flaky.",
       arguments: SourcePathArgsSchema,
       execute: async (
         args: z.infer<typeof SourcePathArgsSchema>,
