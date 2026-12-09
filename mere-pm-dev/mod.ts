@@ -118,6 +118,7 @@ type ModelContext = {
   globalArgs?: z.infer<typeof GlobalArgsSchema>;
   logger?: {
     info: (message: string, fields?: Record<string, unknown>) => void;
+    error?: (message: string, fields?: Record<string, unknown>) => void;
   };
   writeResource: (
     name: ResourceName,
@@ -475,6 +476,7 @@ async function executeAndStore(
   const identity = resultIdentity(method);
   try {
     const result = await execute(method, sourcePath, context);
+    logCompletion(method, result, context);
     return {
       dataHandles: [await context.writeResource(identity, identity, result)],
     };
@@ -494,16 +496,43 @@ async function executeAndStore(
         : {}),
       ...(method === "releaseBuild" ? { baseline: true } : {}),
     };
+    context.logger?.error?.("{method} could not run: {error}", {
+      method,
+      error: result.error,
+    });
     return {
       dataHandles: [await context.writeResource(identity, identity, result)],
     };
   }
 }
 
+/** Log how a method's command ended, so the outcome is visible without reading the stored result. */
+function logCompletion(
+  method: Method,
+  result: Record<string, unknown>,
+  context: ModelContext,
+): void {
+  const failures = result.failures as TestFailure[] | undefined;
+  const flaky = result.flakyTests as string[] | undefined;
+  context.logger?.info(
+    "{method} finished: success={success} exit={exitCode} in {durationMs} ms",
+    {
+      method,
+      success: result.success,
+      exitCode: result.exitCode,
+      durationMs: result.durationMs,
+      ...(result.error ? { error: result.error } : {}),
+      ...(result.buildSummary ? { buildSummary: result.buildSummary } : {}),
+      ...(failures ? { failingTests: failures.map((f) => f.test) } : {}),
+      ...(flaky?.length ? { flakyTests: flaky } : {}),
+    },
+  );
+}
+
 /** Source-tree validation for the Mere package manager itself. */
 export const model = {
   type: "@jeremy/mere-pm-dev",
-  version: "2026.12.09.2",
+  version: "2026.12.09.3",
   description:
     "Build and validate an explicit Mere package-manager source tree using fixed Zig commands run in a Mere shell namespace.",
   globalArguments: GlobalArgsSchema,
@@ -594,6 +623,14 @@ export const model = {
         zigVersion: DEFAULT_ZIG_VERSION,
         ...old,
       }),
+    },
+    {
+      toVersion: "2026.12.09.3",
+      description:
+        "Log each method's outcome on completion. Global arguments unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
     },
   ],
   resources: {
