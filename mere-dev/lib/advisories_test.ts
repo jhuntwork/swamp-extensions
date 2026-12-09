@@ -281,3 +281,55 @@ Deno.test("a repeating Link cursor hits the page cap and fails the source", asyn
   assertEquals(ghsa.ok, false);
   assertEquals(ghsa.note, "more than 10 pages of advisories");
 });
+
+Deno.test("a Link to another host is not followed, so the token stays on GitHub", async () => {
+  const urls: string[] = [];
+  const fetcher: typeof fetch = (input) => {
+    const url = String(input);
+    urls.push(url);
+    return Promise.resolve(
+      url.includes("/v1/query") ? Response.json({}) : Response.json([], {
+        headers: { link: '<https://evil.example/next>; rel="next"' },
+      }),
+    );
+  };
+  const result = await advisoriesForBump(
+    {
+      name: "x",
+      current: "1.0",
+      target: "2.0",
+      githubRepo: { owner: "o", repo: "r" },
+    },
+    providers(fetcher, { githubToken: "secret" }),
+  );
+  const ghsa = result.sources.find((s) => s.source === "ghsa")!;
+  assertEquals(ghsa.ok, false);
+  assertEquals(ghsa.note, "pagination link leaves the GitHub API host");
+  assertEquals(urls.some((u) => u.includes("evil.example")), false);
+});
+
+Deno.test("OSV results are read across pages with the page token", async () => {
+  const tokens: (string | undefined)[] = [];
+  const fetcher: typeof fetch = (_input, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.version === "2") return Promise.resolve(Response.json({}));
+    tokens.push(body.page_token);
+    return Promise.resolve(
+      body.page_token
+        ? Response.json({ vulns: [{ id: "ALPINE-CVE-2026-2" }] })
+        : Response.json({
+          vulns: [{ id: "ALPINE-CVE-2026-1" }],
+          next_page_token: "p2",
+        }),
+    );
+  };
+  const result = await advisoriesForBump(
+    { name: "x", current: "1", target: "2" },
+    providers(fetcher),
+  );
+  assertEquals(tokens, [undefined, "p2"]);
+  assertEquals(result.advisories.map((a) => a.id), [
+    "CVE-2026-1",
+    "CVE-2026-2",
+  ]);
+});
