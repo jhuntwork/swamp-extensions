@@ -33,7 +33,26 @@ the isolated worktree created for a workflow run.
 
 Each result retains exact argv, source path, exit code, bounded stdout/stderr,
 truncation state, duration, success state, and, for build methods, the expected
-binary path. `releaseBuild` additionally records `baseline: true`.
+binary path. `releaseBuild` additionally records `baseline: true`. Captured
+output is capped at 1 MiB; a capped capture keeps its start and its end, since a
+build prints its failures and summary last.
+
+`test` also records what the output says about the run:
+
+- `failures`: each test the Zig build runner reported as not passing, as
+  `{ test, reason }`, where the reason is `failed`, `leaked N allocations`,
+  `timed out after ...` and so on. Read this rather than the raw stderr. When a
+  test fails, Zig prints everything the test binary wrote to stderr so far,
+  including messages that passing tests print on purpose while exercising
+  failure paths (for example `dinitctl restart failed for 'worker'`).
+- `errors`: other top-level error lines, such as compile errors or a failed
+  check step.
+- `buildSummary`: the `Build Summary:` line.
+- `rerun` and `flakyTests`: when tests failed, the suite is run once more. The
+  rerun's exit code, failures and summary are recorded, and tests that failed
+  and then passed are listed in `flakyTests`. The rerun does not change
+  `success` or `exitCode`, which stay those of the first run, so a flaky test
+  still fails validation.
 
 Results use distinct stable resource specs and matching instance identities:
 `fmt-result`, `build-result`, `test-result`, `baseline-build-result`, and

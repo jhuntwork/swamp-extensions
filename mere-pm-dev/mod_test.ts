@@ -7,6 +7,7 @@ import {
   DEV_PACKAGES,
   fixedArgv,
   model,
+  parseZigTestOutput,
   resultIdentity,
   runInShell,
   truncate,
@@ -48,12 +49,148 @@ Deno.test("each method has a distinct stable result identity", () => {
   assertEquals(resultIdentity("smoke"), "smoke-result");
 });
 
-Deno.test("truncate declares whether bounded output was capped", () => {
+Deno.test("truncate keeps the start and the end of capped output", () => {
   assertEquals(truncate("abc", 3), { text: "abc", truncated: false });
-  assertEquals(truncate("abcd", 3), {
-    text: "abc\n... [truncated]",
+  assertEquals(truncate("abcdefgh", 4), {
+    text: "ab\n... [4 bytes truncated] ...\ngh",
     truncated: true,
   });
+});
+
+// Trimmed from a real Zig 0.17.1 `zig build test --summary all` run of Mere
+// with one deliberately failing test. The dinitctl lines come from other,
+// passing tests that exercise failure paths; the runner attaches them to the
+// failing test because they were on the same stderr.
+const ZIG_FAILED_RUN = `test
++- run test 979 pass, 7 skip, 1 fail (987 total)
+error: 'hash.test.probe: deliberately failing' failed:
+       refused
+       dinitctl reload failed for 'worker'
+       dinitctl restart failed for 'worker'
+       expected noise from a passing test
+       expected 1, found 2
+       /home/jeremy/mere-failprobe/src/hash.zig:1260:5: 0x2453570 in test.probe: deliberately failing (all_tests.zig)
+           try std.testing.expectEqual(@as(u32, 1), 2);
+           ^
+failed command: cd . && ./.zig-cache/o/3491dd7bea15440af26e73205d1d1cd4/test --cache-dir=./.zig-cache --seed=0x36c0327a --listen=-
+
+Build Summary: 49/51 steps succeeded (1 failed); 1027/1035 tests passed (7 skipped, 1 failed)
+test transitive failure
++- run test 979 pass, 7 skip, 1 fail (987 total)
+`;
+
+Deno.test("the failing test is named, not the stderr noise attached to it", () => {
+  assertEquals(parseZigTestOutput(ZIG_FAILED_RUN), {
+    buildSummary:
+      "49/51 steps succeeded (1 failed); 1027/1035 tests passed (7 skipped, 1 failed)",
+    failures: [{
+      test: "hash.test.probe: deliberately failing",
+      reason: "failed",
+    }],
+    errors: [],
+  });
+});
+
+Deno.test("leaks, timeouts, crashes and compile errors are all reported", () => {
+  const report = parseZigTestOutput([
+    "error: 'a.test.leaky' leaked 2 allocations:",
+    "error: 'b.test.slow' timed out after 30s with stderr:",
+    "error: 'c.test.crash' terminated with signal ABRT",
+    "src/x.zig:3:9: error: use of undeclared identifier 'y'",
+    "error: src/install.zig has 24 error-dropping sites; the baseline allows 23",
+    "       error: 'indented.lines' are test stderr, not results",
+  ].join("\n"));
+  assertEquals(report.failures, [
+    { test: "a.test.leaky", reason: "leaked 2 allocations" },
+    { test: "b.test.slow", reason: "timed out after 30s" },
+    { test: "c.test.crash", reason: "terminated with signal ABRT" },
+  ]);
+  assertEquals(report.errors, [
+    "src/x.zig:3:9: error: use of undeclared identifier 'y'",
+    "error: src/install.zig has 24 error-dropping sites; the baseline allows 23",
+  ]);
+});
+
+async function runTestMethod(replies: Array<Record<string, unknown>>) {
+  const source = await Deno.makeTempDir();
+  await Deno.writeTextFile(`${source}/build.zig`, "");
+  await Deno.writeTextFile(`${source}/build.zig.zon`, "");
+  const written: Record<string, unknown>[] = [];
+  let call = 0;
+  const { calls, context } = fakeContext(() => ({
+    ok: true,
+    resources: [{ attributes: replies[call++] }],
+  }));
+  try {
+    await model.methods.test.execute({ sourcePath: source }, {
+      ...context,
+      writeResource: (
+        _name: string,
+        _key: string,
+        attributes: Record<string, unknown>,
+      ) => {
+        written.push(attributes);
+        return Promise.resolve({});
+      },
+    });
+  } finally {
+    await Deno.remove(source, { recursive: true });
+  }
+  assertEquals(written.length, 1);
+  return { calls, result: written[0] };
+}
+
+const failedRun = {
+  exitCode: 1,
+  stdout: "",
+  stderr: ZIG_FAILED_RUN,
+  truncated: false,
+  success: false,
+};
+const passedRun = {
+  exitCode: 0,
+  stdout: "",
+  stderr: "",
+  truncated: false,
+  success: true,
+};
+
+Deno.test("a passing test run is not rerun", async () => {
+  const { calls, result } = await runTestMethod([passedRun]);
+  assertEquals(calls.length, 1);
+  assertEquals(result.success, true);
+  assertEquals(result.failures, []);
+  assertEquals(result.rerun, undefined);
+});
+
+Deno.test("a test that fails then passes is listed as flaky, and the run still fails", async () => {
+  const { calls, result } = await runTestMethod([failedRun, passedRun]);
+  assertEquals(calls.length, 2);
+  assertEquals(result.success, false);
+  assertEquals(result.exitCode, 1);
+  assertEquals(result.flakyTests, ["hash.test.probe: deliberately failing"]);
+  assertEquals((result.rerun as Record<string, unknown>).success, true);
+});
+
+Deno.test("a test that fails twice is not flaky", async () => {
+  const { result } = await runTestMethod([failedRun, failedRun]);
+  assertEquals(result.flakyTests, []);
+  assertEquals(
+    (result.rerun as Record<string, unknown>).failures,
+    [{ test: "hash.test.probe: deliberately failing", reason: "failed" }],
+  );
+});
+
+Deno.test("a build that fails without failing tests is not rerun", async () => {
+  const { calls, result } = await runTestMethod([{
+    ...failedRun,
+    stderr: "src/x.zig:3:9: error: use of undeclared identifier 'y'\n",
+  }]);
+  assertEquals(calls.length, 1);
+  assertEquals(result.errors, [
+    "src/x.zig:3:9: error: use of undeclared identifier 'y'",
+  ]);
+  assertEquals(result.rerun, undefined);
 });
 
 Deno.test("packaged delivery workflow checks formatting before the test run", async () => {
