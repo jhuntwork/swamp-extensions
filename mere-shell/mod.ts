@@ -30,6 +30,24 @@ const PackageNameSchema = z.string().regex(
   "package names may contain only package identifier characters",
 );
 
+/**
+ * A package for the shell: a bare name takes the newest version the
+ * repository has when the shell is first built, or `{ name, version }` pins
+ * that exact version. Mere reuses a built shell for as long as the profile
+ * text is unchanged, so only a pinned package moves when the pin does.
+ */
+export const PackageSpecSchema = z.union([
+  PackageNameSchema,
+  z.object({
+    name: PackageNameSchema,
+    version: z.string().regex(
+      /^[A-Za-z0-9._+~-]+$/,
+      "package versions may contain only version characters",
+    ),
+  }).strict(),
+]);
+export type PackageSpec = z.infer<typeof PackageSpecSchema>;
+
 const ResultSchema = z.object({
   exitCode: z.number(),
   stdout: z.string(),
@@ -38,7 +56,7 @@ const ResultSchema = z.object({
   durationMs: z.number(),
   mereVersion: z.string(),
   mereRoot: z.string(),
-  packages: z.array(z.string()),
+  packages: z.array(PackageSpecSchema),
   argv: z.array(z.string()),
   success: z.boolean(),
   error: z.string().optional(),
@@ -299,27 +317,43 @@ export async function ensureRoot(
   }
 }
 
+/** The Mere profile text for a package list; a pinned version is exact. */
+export function profileKdl(packages: PackageSpec[]): string {
+  const packageLines = packages.map((pkg) =>
+    typeof pkg === "string"
+      ? `  package "${pkg}"`
+      : `  package "${pkg.name}" version="${pkg.version}"`
+  ).join("\n");
+  return `profile {\n${packageLines}\n}\n`;
+}
+
 async function writeProfileKdl(
   dir: string,
-  packages: string[],
+  packages: PackageSpec[],
 ): Promise<string> {
   await Deno.mkdir(dir, { recursive: true });
   const profilePath = `${dir}/profile.kdl`;
-  const packageLines = packages.map((pkg) => `  package "${pkg}"`).join("\n");
-  await Deno.writeTextFile(profilePath, `profile {\n${packageLines}\n}\n`);
+  await Deno.writeTextFile(profilePath, profileKdl(packages));
   return profilePath;
 }
 
+/**
+ * Cap UTF-8 output, keeping its start and its end: commands such as builds
+ * print their failures and summary last.
+ */
 export function truncate(
   str: string,
   maxBytes: number,
 ): { text: string; truncated: boolean } {
   const bytes = new TextEncoder().encode(str);
   if (bytes.length <= maxBytes) return { text: str, truncated: false };
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const head = Math.floor(maxBytes / 2);
+  const tail = maxBytes - head;
   return {
-    text: new TextDecoder("utf-8", { fatal: false }).decode(
-      bytes.slice(0, maxBytes),
-    ) + "\n... [truncated]",
+    text: decoder.decode(bytes.slice(0, head)) +
+      `\n... [${bytes.length - maxBytes} bytes truncated] ...\n` +
+      decoder.decode(bytes.slice(bytes.length - tail)),
     truncated: true,
   };
 }
@@ -327,7 +361,7 @@ export function truncate(
 /** Swamp model definition for verified, cancellable Mere shell execution. */
 export const model = {
   type: "@jeremy/mere-shell",
-  version: "2026.11.13.3",
+  version: "2026.12.09.1",
   description:
     "Execute typed argv inside a verified, cancellable Mere Linux shell namespace.",
   globalArguments: GlobalArgsSchema,
@@ -383,6 +417,13 @@ export const model = {
     upgradeAttributes: (
       old: Record<string, unknown>,
     ): Record<string, unknown> => old,
+  }, {
+    toVersion: "2026.12.09.1",
+    description:
+      "Accept { name, version } package entries that pin an exact version, and keep the end of capped output. Global arguments unchanged.",
+    upgradeAttributes: (
+      old: Record<string, unknown>,
+    ): Record<string, unknown> => old,
   }],
   resources: {
     result: {
@@ -397,8 +438,8 @@ export const model = {
       description:
         "Run an exact argv inside a Mere shell with specified packages available.",
       arguments: z.object({
-        packages: z.array(PackageNameSchema).describe(
-          "Packages to make available in the shell.",
+        packages: z.array(PackageSpecSchema).describe(
+          "Packages to make available in the shell: a name, or { name, version } to pin an exact version. A bare name resolves once, when the shell is first built, and Mere reuses that shell until the package list changes.",
         ),
         argv: z.array(z.string()).min(1).describe(
           "Exact command argv; argv[0] is the executable.",
@@ -410,7 +451,7 @@ export const model = {
       // deno-lint-ignore no-explicit-any
       execute: async (args: Record<string, unknown>, context: any) => {
         const { packages, argv, workdir } = args as {
-          packages: string[];
+          packages: PackageSpec[];
           argv: string[];
           workdir?: string;
         };

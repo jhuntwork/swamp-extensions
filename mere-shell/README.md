@@ -45,6 +45,18 @@ private tmpfs, so a directory below `/tmp` on the host does not exist there, and
 download, naming where to move the directory. Symlinks are resolved first, so a
 link into `/tmp` is refused too. Anything else is passed to `mere`.
 
+Each entry in `packages` is a package name, or `{ "name": ..., "version": ... }`
+to pin an exact version:
+
+```bash
+  --input 'packages=["cmake",{"name":"zig","version":"0.17.1"}]'
+```
+
+Mere builds the shell from these packages once and reuses it for as long as the
+list is unchanged. A bare name therefore stays on whichever version the
+repository offered when the shell was first built. Pin any package whose version
+matters.
+
 ## Upgrading from command strings
 
 Version `2026.08.17.1` replaces the required `command` string with exact
@@ -71,11 +83,11 @@ The `result` resource contains:
 | Field | Type | Description |
 |-------|------|-------------|
 | `exitCode` | number | Process exit code |
-| `stdout` | string | Standard output (truncated at 1MB) |
-| `stderr` | string | Standard error (truncated at 1MB) |
+| `stdout` | string | Standard output; over 1MB, the start and end are kept |
+| `stderr` | string | Standard error; over 1MB, the start and end are kept |
 | `durationMs` | number | Wall-clock execution time |
 | `mereVersion` | string | Actual mere version used |
-| `packages` | string[] | Packages installed in the shell |
+| `packages` | (string \| {name, version})[] | Packages installed in the shell, as given |
 | `argv` | string[] | Exact argv to run; `argv[0]` is the executable. |
 | `success` | boolean | True when the command exits successfully. |
 | `error` | string? | Error message if setup failed |

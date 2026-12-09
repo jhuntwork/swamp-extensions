@@ -8,6 +8,7 @@ import {
   ensureRoot,
   model,
   parseSHA256SUMS,
+  profileKdl,
   isUnreachablePath,
   requireReachableWorkdir,
   resolveMereRoot,
@@ -94,12 +95,40 @@ Deno.test("sha256Hex produces the canonical digest", async () => {
   );
 });
 
-Deno.test("truncate declares whether output was capped", () => {
+Deno.test("truncate keeps the start and the end of capped output", () => {
   assertEquals(truncate("abc", 3), { text: "abc", truncated: false });
-  assertEquals(truncate("abcd", 3), {
-    text: "abc\n... [truncated]",
+  assertEquals(truncate("abcdefgh", 4), {
+    text: "ab\n... [4 bytes truncated] ...\ngh",
     truncated: true,
   });
+});
+
+Deno.test("a pinned package is written with an exact version", () => {
+  assertEquals(
+    profileKdl(["busybox", { name: "zig", version: "0.17.1" }]),
+    'profile {\n  package "busybox"\n  package "zig" version="0.17.1"\n}\n',
+  );
+});
+
+Deno.test("package versions reject profile syntax injection", () => {
+  for (const version of ['0.17.1" release=1', "0.17 1", ""]) {
+    assertThrows(
+      () =>
+        model.methods.run.arguments.parse({
+          packages: [{ name: "zig", version }],
+          argv: ["zig", "version"],
+        }),
+      Error,
+    );
+  }
+  assertThrows(
+    () =>
+      model.methods.run.arguments.parse({
+        packages: [{ name: "zig", version: "0.17.1", release: 2 }],
+        argv: ["zig", "version"],
+      }),
+    Error,
+  );
 });
 
 Deno.test({

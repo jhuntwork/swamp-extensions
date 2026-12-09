@@ -35,6 +35,13 @@ const PackageNameSchema = z.string().regex(
   "package names may contain only package identifier characters",
 );
 
+/**
+ * Zig the shell installs unless a definition says otherwise. Raise it when
+ * Mere's build.zig.zon raises minimum_zig_version: every method that runs
+ * Zig checks the two agree before building.
+ */
+export const DEFAULT_ZIG_VERSION = "0.17.1";
+
 const GlobalArgsSchema = z.object({
   shell: z.string().min(1).default("mere-shell-pm").describe(
     "Name of the @jeremy/mere-shell definition that runs every command. It is created on first use with default settings; create it first to pin a Mere version or root.",
@@ -43,7 +50,55 @@ const GlobalArgsSchema = z.object({
     .describe(
       "Packages available inside the shell. The default matches the Mere project's development profile.",
     ),
+  zigVersion: z.string().regex(/^(\d+\.\d+\.\d+)?$/).default(
+    DEFAULT_ZIG_VERSION,
+  ).describe(
+    "Exact Zig version the shell installs. Mere reuses a built shell until its package list changes, so an unpinned zig would stay on whatever version it first resolved. Empty leaves zig unpinned.",
+  ),
 });
+
+/** The package list handed to mere-shell, with zig pinned when a version is set. */
+export function shellPackages(
+  globals: z.infer<typeof GlobalArgsSchema>,
+): Array<string | { name: string; version: string }> {
+  return globals.packages.map((name) =>
+    name === "zig" && globals.zigVersion !== ""
+      ? { name, version: globals.zigVersion }
+      : name
+  );
+}
+
+/** `.minimum_zig_version` from a build.zig.zon, if it declares one. */
+export function minimumZigVersion(zon: string): string | undefined {
+  return /\.minimum_zig_version\s*=\s*"([^"]+)"/.exec(zon)?.[1];
+}
+
+/**
+ * Why a Zig version cannot build a source that needs `minimum`, or undefined
+ * when it can. Zig changes its language and standard library between minor
+ * releases, so the major and minor must match and the patch must be at least
+ * the minimum's.
+ */
+export function zigMismatch(
+  actual: string,
+  minimum: string,
+): string | undefined {
+  // `mere shell` prints its own progress to stdout when it first builds a
+  // shell, before the command runs, so the version is the last line.
+  const reported = actual.trim().split("\n").at(-1)?.trim() ?? "";
+  const parse = (v: string) => /^(\d+)\.(\d+)\.(\d+)/.exec(v);
+  const have = parse(reported);
+  const need = parse(minimum);
+  if (!need) return undefined;
+  if (!have) return `could not read a Zig version from "${reported}"`;
+  const [haveMajor, haveMinor, havePatch] = have.slice(1).map(Number);
+  const [needMajor, needMinor, needPatch] = need.slice(1).map(Number);
+  if (
+    haveMajor === needMajor && haveMinor === needMinor &&
+    havePatch >= needPatch
+  ) return undefined;
+  return `the shell has Zig ${reported} but build.zig.zon needs ${minimum} (same minor release, at least that patch); set the zigVersion global argument`;
+}
 
 type ShellResult = {
   exitCode: number;
@@ -105,6 +160,7 @@ const TestRunReportSchema = z.object({
   buildSummary: z.string().optional(),
   failures: z.array(TestFailureSchema),
   errors: z.array(z.string()),
+  error: z.string().optional(),
 });
 const TestResultSchema = CommandResultSchema.extend({
   buildSummary: z.string().optional(),
@@ -242,7 +298,7 @@ export async function runInShell(
     modelType: "@jeremy/mere-shell",
     name: globals.shell,
     method: "run",
-    arguments: { packages: globals.packages, argv, workdir: cwd },
+    arguments: { packages: shellPackages(globals), argv, workdir: cwd },
   });
   if (!result.ok) {
     throw new Error(`mere-shell ${globals.shell}: ${result.error.message}`);
@@ -295,6 +351,31 @@ function commandResult(
   };
 }
 
+/**
+ * Fail before building when the shell's Zig cannot build this source, so the
+ * result says so instead of showing the compile errors an older or newer Zig
+ * produces.
+ */
+async function requireMatchingZig(
+  sourcePath: string,
+  context: ModelContext,
+): Promise<void> {
+  const minimum = minimumZigVersion(
+    await Deno.readTextFile(`${sourcePath}/build.zig.zon`),
+  );
+  if (!minimum) return;
+  const version = await runInShell(["zig", "version"], sourcePath, context);
+  if (!version.success) {
+    throw new Error(
+      `could not run zig version in the shell: ${
+        version.error ?? version.stderr.trim()
+      }`,
+    );
+  }
+  const mismatch = zigMismatch(version.stdout, minimum);
+  if (mismatch) throw new Error(mismatch);
+}
+
 async function execute(
   method: Method,
   sourcePath: string,
@@ -303,6 +384,7 @@ async function execute(
   const argv = fixedArgv(method);
   const start = performance.now();
   await requireSourceTree(sourcePath);
+  if (argv[0] === "zig") await requireMatchingZig(sourcePath, context);
   const output = await runInShell(argv, sourcePath, context);
   const result = commandResult(
     sourcePath,
@@ -346,7 +428,24 @@ async function withTestReport(
   if (output.success || first.failures.length === 0) return report;
 
   const start = performance.now();
-  const again = await runInShell(argv, sourcePath, context);
+  let again: ShellResult;
+  try {
+    again = await runInShell(argv, sourcePath, context);
+  } catch (error) {
+    // Keep the first run's findings: the rerun is only evidence.
+    return {
+      ...report,
+      rerun: {
+        exitCode: -1,
+        success: false,
+        durationMs: Math.round(performance.now() - start),
+        failures: [],
+        errors: [],
+        error: error instanceof Error ? error.message : String(error),
+      },
+      flakyTests: [],
+    };
+  }
   const second = parseZigTestOutput(again.stderr + "\n" + again.stdout);
   const stillFailing = new Set(second.failures.map((f) => f.test));
   const rerunCompleted = again.success || second.failures.length > 0;
@@ -404,7 +503,7 @@ async function executeAndStore(
 /** Source-tree validation for the Mere package manager itself. */
 export const model = {
   type: "@jeremy/mere-pm-dev",
-  version: "2026.12.09.1",
+  version: "2026.12.09.2",
   description:
     "Build and validate an explicit Mere package-manager source tree using fixed Zig commands run in a Mere shell namespace.",
   globalArguments: GlobalArgsSchema,
@@ -484,6 +583,17 @@ export const model = {
       upgradeAttributes: (
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2026.12.09.2",
+      description:
+        "Pin the shell's Zig with the new zigVersion global argument and check it against build.zig.zon before building.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => ({
+        zigVersion: DEFAULT_ZIG_VERSION,
+        ...old,
+      }),
     },
   ],
   resources: {

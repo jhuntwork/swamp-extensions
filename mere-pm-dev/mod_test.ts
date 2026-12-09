@@ -4,13 +4,16 @@ import {
   assertThrows,
 } from "jsr:@std/assert@1.0.19";
 import {
+  DEFAULT_ZIG_VERSION,
   DEV_PACKAGES,
   fixedArgv,
+  minimumZigVersion,
   model,
   parseZigTestOutput,
   resultIdentity,
   runInShell,
   truncate,
+  zigMismatch,
 } from "./mod.ts";
 
 Deno.test("source paths must be absolute", () => {
@@ -111,16 +114,22 @@ Deno.test("leaks, timeouts, crashes and compile errors are all reported", () => 
   ]);
 });
 
-async function runTestMethod(replies: Array<Record<string, unknown>>) {
+async function runTestMethod(
+  replies: Array<Record<string, unknown> | null>,
+  zon = "",
+) {
   const source = await Deno.makeTempDir();
   await Deno.writeTextFile(`${source}/build.zig`, "");
-  await Deno.writeTextFile(`${source}/build.zig.zon`, "");
+  await Deno.writeTextFile(`${source}/build.zig.zon`, zon);
   const written: Record<string, unknown>[] = [];
   let call = 0;
-  const { calls, context } = fakeContext(() => ({
-    ok: true,
-    resources: [{ attributes: replies[call++] }],
-  }));
+  // A reply of null stands for a shell call that fails outright.
+  const { calls, context } = fakeContext(() => {
+    const reply = replies[call++];
+    return reply === null
+      ? { ok: false, error: { message: "shell unavailable" } }
+      : { ok: true, resources: [{ attributes: reply }] };
+  });
   try {
     await model.methods.test.execute({ sourcePath: source }, {
       ...context,
@@ -288,7 +297,9 @@ Deno.test("commands run in the named mere-shell with the default dev packages", 
   assertEquals(calls[0].name, "mere-shell-pm");
   assertEquals(calls[0].method, "run");
   assertEquals(calls[0].arguments, {
-    packages: [...DEV_PACKAGES],
+    packages: DEV_PACKAGES.map((name) =>
+      name === "zig" ? { name, version: DEFAULT_ZIG_VERSION } : name
+    ),
     argv: ["zig", "build"],
     workdir: "/work/mere",
   });
@@ -309,13 +320,66 @@ Deno.test("shell and packages can be overridden per definition", async () => {
         },
       }],
     }),
-    { shell: "my-shell", packages: ["zig"] },
+    { shell: "my-shell", packages: ["zig", "make"], zigVersion: "0.18.0" },
   );
   await runInShell(["zig", "version"], "/w", context);
   assertEquals(calls[0].name, "my-shell");
-  assertEquals((calls[0].arguments as { packages: string[] }).packages, [
+  assertEquals((calls[0].arguments as { packages: unknown[] }).packages, [
+    { name: "zig", version: "0.18.0" },
+    "make",
+  ]);
+});
+
+Deno.test("an empty zigVersion leaves zig unpinned", async () => {
+  const { calls, context } = fakeContext(
+    () => ({
+      ok: true,
+      resources: [{
+        attributes: {
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+          truncated: false,
+          success: true,
+        },
+      }],
+    }),
+    { packages: ["zig"], zigVersion: "" },
+  );
+  await runInShell(["zig", "version"], "/w", context);
+  assertEquals((calls[0].arguments as { packages: unknown[] }).packages, [
     "zig",
   ]);
+});
+
+Deno.test("the minimum Zig version is read from build.zig.zon", () => {
+  assertEquals(
+    minimumZigVersion(
+      '.{\n    .name = .mere,\n    .minimum_zig_version = "0.17.0",\n}',
+    ),
+    "0.17.0",
+  );
+  assertEquals(minimumZigVersion(".{ .name = .mere }"), undefined);
+});
+
+Deno.test("a Zig of another minor release, or an older patch, is refused", () => {
+  assertEquals(zigMismatch("0.17.1\n", "0.17.0"), undefined);
+  assertEquals(zigMismatch("0.17.0", "0.17.0"), undefined);
+  assertEquals(
+    zigMismatch("0.16.0\n", "0.17.0"),
+    "the shell has Zig 0.16.0 but build.zig.zon needs 0.17.0 (same minor release, at least that patch); set the zigVersion global argument",
+  );
+  assertEquals(zigMismatch("0.18.0", "0.17.0") !== undefined, true);
+  assertEquals(zigMismatch("0.17.0", "0.17.2") !== undefined, true);
+  assertEquals(zigMismatch("", "0.17.0") !== undefined, true);
+  // The first run of a shell prints Mere's install log ahead of the output.
+  assertEquals(
+    zigMismatch(
+      "building shell profile\n  zig-0.16.0 installed\n0.16.0\n",
+      "0.17.0",
+    ),
+    "the shell has Zig 0.16.0 but build.zig.zon needs 0.17.0 (same minor release, at least that patch); set the zigVersion global argument",
+  );
 });
 
 Deno.test("a failed shell call is reported as an error, not a result", async () => {
@@ -351,4 +415,47 @@ Deno.test("package names are constrained before they reach the shell", () => {
     model.globalArguments.safeParse({ packages: [] }).success,
     false,
   );
+});
+
+const zon17 = '.{ .minimum_zig_version = "0.17.0" }';
+const zigVersionReply = (version: string) => ({
+  ...passedRun,
+  stdout: `${version}\n`,
+});
+
+Deno.test("the shell's Zig is checked against build.zig.zon before building", async () => {
+  const { calls, result } = await runTestMethod(
+    [zigVersionReply("0.17.1"), passedRun],
+    zon17,
+  );
+  assertEquals(
+    calls.map((c) => (c.arguments as { argv: string[] }).argv),
+    [["zig", "version"], ["zig", "build", "test", "--summary", "all"]],
+  );
+  assertEquals(result.success, true);
+});
+
+Deno.test("a mismatched Zig fails with the reason and builds nothing", async () => {
+  const { calls, result } = await runTestMethod(
+    [zigVersionReply("0.16.0")],
+    zon17,
+  );
+  assertEquals(calls.length, 1);
+  assertEquals(result.success, false);
+  assertEquals(
+    result.error,
+    "the shell has Zig 0.16.0 but build.zig.zon needs 0.17.0 (same minor release, at least that patch); set the zigVersion global argument",
+  );
+});
+
+Deno.test("a rerun that cannot start keeps the first run's failures", async () => {
+  const { result } = await runTestMethod([failedRun, null]);
+  assertEquals(result.success, false);
+  assertEquals(result.failures, [
+    { test: "hash.test.probe: deliberately failing", reason: "failed" },
+  ]);
+  assertEquals(result.flakyTests, []);
+  const rerun = result.rerun as Record<string, unknown>;
+  assertEquals(rerun.success, false);
+  assertEquals(rerun.error, "mere-shell mere-shell-pm: shell unavailable");
 });
