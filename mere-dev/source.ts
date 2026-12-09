@@ -10,7 +10,12 @@ import {
   RateLimited,
 } from "./lib/upstream.ts";
 import { runCommand } from "./lib/runner.ts";
-import { advisoriesForBump, type AdvisoryProviders } from "./lib/advisories.ts";
+import {
+  advisoriesForBump,
+  type AdvisoryProviders,
+  applyRecipeContext,
+  type RecipeContext,
+} from "./lib/advisories.ts";
 import {
   bumpKind,
   compareVersions,
@@ -292,6 +297,18 @@ const AdvisorySchema = z.object({
     summary: z.string().optional(),
     fixedIn: z.string().optional(),
   })),
+  alreadyPatched: z.array(z.string()).default([]).describe(
+    "Advisories the bump fixes that the recipe already patches, found by CVE " +
+      "ID in its source file names. They are not counted in advisories.",
+  ),
+  embedded: z.boolean().default(false).describe(
+    "The recipe ships only development packages, so its consumers carry its " +
+      "code from their own builds and a fix reaches users only when they are " +
+      "rebuilt.",
+  ),
+  dependents: z.array(z.string()).default([]).describe(
+    "For an embedded recipe, the recipes that depend on its packages.",
+  ),
   sources: z.array(z.object({
     source: z.string(),
     ok: z.boolean(),
@@ -310,6 +327,10 @@ const ScanAdvisoriesArgs = z.object({
     "Alpine:v3.23",
     "Debian:13",
   ]).describe("OSV ecosystems to query by package name and version."),
+  recipeBinding: z.string().min(1).default("merelinux").describe(
+    "The recipes binding whose scan data names each recipe's sources, " +
+      "packages and dependencies.",
+  ),
   nameAliases: z.record(z.string(), z.string()).default({}).describe(
     "Recipe name to package name, for recipes the ecosystems name differently.",
   ),
@@ -730,6 +751,21 @@ export const model = {
             `no upstream data in "${args.upstreamBinding}"; run its scanLatest first`,
           );
         }
+        const recipeRecords = await context.readModelData(
+          args.recipeBinding,
+          "recipe",
+        );
+        if (recipeRecords.length === 0) {
+          throw new Error(
+            `no recipe data in "${args.recipeBinding}"; run its scan first`,
+          );
+        }
+        const recipes: RecipeContext[] = recipeRecords.map((r) => ({
+          name: String(r.attributes.name),
+          depends: (r.attributes.depends ?? []) as string[],
+          packages: (r.attributes.packages ?? []) as { name: string }[],
+          sources: (r.attributes.sources ?? []) as { url: string }[],
+        }));
         const handles: { name: string }[] = new Array(pending.length);
         let next = 0;
         await Promise.all(
@@ -739,12 +775,16 @@ export const model = {
               const index = next++;
               const item = pending[index];
               const started = performance.now();
-              const result = await advisoriesForBump({
-                name: item.name,
-                current: item.current,
-                target: item.target,
-                ...(item.repo ? { githubRepo: item.repo } : {}),
-              }, providers);
+              const result = applyRecipeContext(
+                await advisoriesForBump({
+                  name: item.name,
+                  current: item.current,
+                  target: item.target,
+                  ...(item.repo ? { githubRepo: item.repo } : {}),
+                }, providers),
+                recipes.find((recipe) => recipe.name === item.name),
+                recipes,
+              );
               handles[index] = await context.writeResource(
                 "advisory",
                 `advisory-${item.name}`,

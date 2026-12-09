@@ -346,3 +346,75 @@ export async function advisoriesForBump(
     : "no-data";
   return { status, advisories, sources };
 }
+
+/** What the scan reads from one recipe record. */
+export interface RecipeContext {
+  name: string;
+  depends: string[];
+  packages: { name: string }[];
+  sources: { url: string }[];
+}
+
+/** An advisory result put in the context of the recipe it concerns. */
+export interface ContextualResult extends AdvisoryResult {
+  /** Advisories the bump fixes but the recipe already patches by CVE ID. */
+  alreadyPatched: string[];
+  /** The recipe ships only development packages, so consumers embed it. */
+  embedded: boolean;
+  /** Recipes that must be rebuilt for an embedded fix to reach users. */
+  dependents: string[];
+}
+
+/** CVE IDs named in a recipe's source file names or URLs, upper-cased. */
+export function patchedCves(sources: { url: string }[]): string[] {
+  const found = new Set<string>();
+  for (const source of sources) {
+    for (const match of source.url.matchAll(/CVE-\d{4}-\d{4,}/gi)) {
+      found.add(match[0].toUpperCase());
+    }
+  }
+  return [...found].sort();
+}
+
+/**
+ * Remove advisories the recipe already patches, and say when a fix cannot
+ * reach users without rebuilding other recipes. A recipe that builds only
+ * `-dev` packages, as expat and libevent do, is linked into its consumers at
+ * their build time: there is no runtime package to update.
+ */
+export function applyRecipeContext(
+  result: AdvisoryResult,
+  recipe: RecipeContext | undefined,
+  recipes: RecipeContext[],
+): ContextualResult {
+  const patched = new Set(recipe ? patchedCves(recipe.sources) : []);
+  const alreadyPatched: string[] = [];
+  const advisories = result.advisories.filter((advisory) => {
+    const names = [advisory.id, ...advisory.aliases].map((id) =>
+      id.toUpperCase()
+    );
+    if (!names.some((id) => patched.has(id))) return true;
+    alreadyPatched.push(advisory.id);
+    return false;
+  });
+  const status = advisories.length === 0 && result.status === "fixed"
+    ? "none-known"
+    : result.status;
+  const embedded = recipe !== undefined && recipe.packages.length > 0 &&
+    recipe.packages.every((pkg) => pkg.name.endsWith("-dev"));
+  const provided = new Set(recipe?.packages.map((pkg) => pkg.name) ?? []);
+  const dependents = embedded
+    ? recipes.filter((other) =>
+      other.name !== recipe.name &&
+      other.depends.some((dependency) => provided.has(dependency))
+    ).map((other) => other.name).sort()
+    : [];
+  return {
+    status,
+    advisories,
+    sources: result.sources,
+    alreadyPatched: alreadyPatched.sort(),
+    embedded,
+    dependents,
+  };
+}
