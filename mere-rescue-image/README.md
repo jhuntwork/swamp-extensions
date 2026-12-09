@@ -41,11 +41,11 @@ byte.
 
 ## Resources
 
-| Resource | Contents |
-| --- | --- |
-| `rescue-build` | Verified build output and digest summary |
-| `rescue-manifest` | Machine-readable manifest with provenance |
-| `rescue-safety` | Whether the disk-safety check accepted the build and left the sentinel unchanged |
+| Resource          | Contents                                                                         |
+| ----------------- | -------------------------------------------------------------------------------- |
+| `rescue-build`    | Verified build output and digest summary                                         |
+| `rescue-manifest` | Machine-readable manifest with provenance                                        |
+| `rescue-safety`   | Whether the disk-safety check accepted the build and left the sentinel unchanged |
 
 ## Safety
 

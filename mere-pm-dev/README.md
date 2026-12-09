@@ -74,9 +74,9 @@ build prints its failures and summary last.
 
 Results use distinct stable resource specs and matching instance identities:
 `fmt-result`, `build-result`, `test-result`, `baseline-build-result`, and
-`smoke-result`.
-Composed workflows should retrieve them by `specName` and read the payload under
-`.attributes`; they must not infer result type from invocation order.
+`smoke-result`. Composed workflows should retrieve them by `specName` and read
+the payload under `.attributes`; they must not infer result type from invocation
+order.
 
 ## Suggested release validation
 
@@ -106,13 +106,13 @@ This package distributes an explicit two-phase delivery path:
    an independent read-only adversarial review through
    `mere-adversarial-reviewer`. Implementation changes must receive a passing
    review before delivery; set `changeKind: version-release` only for a
-   version-release change that is intentionally exempt. The workflow stages
-   only `allowedPaths`, pushes a non-force branch, and creates and verifies a
+   version-release change that is intentionally exempt. The workflow stages only
+   `allowedPaths`, pushes a non-force branch, and creates and verifies a
    same-repository pull request.
 
 Before running `@jeremy/mere-change`, ensure the workspace has the dedicated
-reviewer behavior. If it does not exist, create it with `@mgreten/cli-agent`
-and configure an installed, authenticated provider:
+reviewer behavior. If it does not exist, create it with `@mgreten/cli-agent` and
+configure an installed, authenticated provider:
 
 ```sh
 swamp behavior create @mgreten/cli-agent mere-adversarial-reviewer \
@@ -139,8 +139,8 @@ returns structured JSON and the workflow blocks delivery unless its verdict is
 
 The separation is functional, not an approval pause: it gives implementation a
 real candidate worktree while keeping the delivery run bound to its validation,
-commit, push, evidence, and PR operations. `@jeremy/mere-change-prepare` has
-no commit, push, pull-request, or credential-bearing binding.
+commit, push, evidence, and PR operations. `@jeremy/mere-change-prepare` has no
+commit, push, pull-request, or credential-bearing binding.
 
 Neither workflow carries credentials or local validation model instances.
 `@jeremy/mere-change` does require the workspace's dedicated

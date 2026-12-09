@@ -6,23 +6,23 @@ import {
 } from "jsr:@std/assert@1.0.19";
 import {
   ensureRoot,
+  isUnreachablePath,
   model,
   parseSHA256SUMS,
   profileKdl,
-  writeProfileKdl,
-  isUnreachablePath,
   requireReachableWorkdir,
   resolveMereRoot,
   runCommand,
   sha256Hex,
   truncate,
+  writeProfileKdl,
 } from "./mod.ts";
 
 Deno.test("package names reject profile syntax injection", () => {
   assertThrows(
     () =>
       model.methods.run.arguments.parse({
-        packages: ["safe-package\"\n profile {"],
+        packages: ['safe-package"\n profile {'],
         argv: ["mere", "describe"],
       }),
     Error,
@@ -34,8 +34,14 @@ Deno.test("resolveMereRoot selects the host root without a symlink", () => {
   assertEquals(resolveMereRoot("", true), "/");
   assertEquals(resolveMereRoot("/", true), "/");
   assertEquals(resolveMereRoot("/tmp/mere-root", false), "/tmp/mere-root");
-  assertEquals(resolveMereRoot("", false, "/repo/.swamp/mere-shell/root"), "/repo/.swamp/mere-shell/root");
-  assertEquals(resolveMereRoot("/tmp/mere-root", false, "/repo/default"), "/tmp/mere-root");
+  assertEquals(
+    resolveMereRoot("", false, "/repo/.swamp/mere-shell/root"),
+    "/repo/.swamp/mere-shell/root",
+  );
+  assertEquals(
+    resolveMereRoot("/tmp/mere-root", false, "/repo/default"),
+    "/tmp/mere-root",
+  );
   assertThrows(
     () => resolveMereRoot("/tmp/mere-root", true),
     Error,
@@ -196,7 +202,11 @@ Deno.test("an unreachable working directory is refused with the reason", async (
 });
 
 Deno.test("a missing, relative, or non-directory working directory is refused", async () => {
-  await assertRejects(() => requireReachableWorkdir("relative/path"), Error, "absolute");
+  await assertRejects(
+    () => requireReachableWorkdir("relative/path"),
+    Error,
+    "absolute",
+  );
   await assertRejects(
     () => requireReachableWorkdir("/home/does-not-exist-xyz"),
     Error,
@@ -205,7 +215,11 @@ Deno.test("a missing, relative, or non-directory working directory is refused", 
   const home = Deno.env.get("HOME") ?? "";
   const file = await Deno.makeTempFile({ dir: home, prefix: ".workdir-file-" });
   try {
-    await assertRejects(() => requireReachableWorkdir(file), Error, "not a directory");
+    await assertRejects(
+      () => requireReachableWorkdir(file),
+      Error,
+      "not a directory",
+    );
   } finally {
     await Deno.remove(file);
   }
@@ -217,7 +231,11 @@ Deno.test("a symlink into /tmp is judged by where it points", async () => {
   const link = `${home}/.workdir-link-${crypto.randomUUID()}`;
   await Deno.symlink(target, link);
   try {
-    await assertRejects(() => requireReachableWorkdir(link), Error, "private tmpfs");
+    await assertRejects(
+      () => requireReachableWorkdir(link),
+      Error,
+      "private tmpfs",
+    );
   } finally {
     await Deno.remove(link);
     await Deno.remove(target);

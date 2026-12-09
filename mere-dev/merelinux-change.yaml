@@ -24,7 +24,7 @@ inputs:
       type: string
       minLength: 40
       maxLength: 64
-      pattern: '^[0-9a-fA-F]{40,64}$'
+      pattern: "^[0-9a-fA-F]{40,64}$"
       description: Immutable commit on main from which the branch is created.
     proposal:
       type: string
@@ -79,12 +79,12 @@ inputs:
       type: string
       minLength: 1
       default: merelinux-recipe-validation
-      description: '@jeremy/mere-dev binding for validate, build, and import.'
+      description: "@jeremy/mere-dev binding for validate, build, and import."
     shellModel:
       type: string
       minLength: 1
       default: merelinux-recipe-smoke
-      description: '@jeremy/mere-shell binding sharing the dev root, used only without smoke.json.'
+      description: "@jeremy/mere-shell binding sharing the dev root, used only without smoke.json."
     rationale:
       type: string
       default: ""
@@ -104,11 +104,11 @@ inputs:
     maintainerContext:
       type: object
       properties:
-        kind: {type: string, const: change}
-        problem: {type: string, minLength: 1}
-        rationale: {type: string, minLength: 1}
-        consequences: {type: string}
-        verification: {type: string}
+        kind: { type: string, const: change }
+        problem: { type: string, minLength: 1 }
+        rationale: { type: string, minLength: 1 }
+        consequences: { type: string }
+        verification: { type: string }
       required: [kind, problem, rationale]
       additionalProperties: false
       description: Optional reviewer context for changes that need explanation.

@@ -109,7 +109,11 @@ Deno.test({
       );
 
       assertEquals(
-        (await repo.json(["workflow", "validate", "@jeremy/mere-dev/recipe-bump"]))
+        (await repo.json([
+          "workflow",
+          "validate",
+          "@jeremy/mere-dev/recipe-bump",
+        ]))
           .passed,
         true,
       );

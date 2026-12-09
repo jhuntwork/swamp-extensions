@@ -2,29 +2,29 @@
 
 Everything for working on MereLinux recipes. One extension, three behaviors:
 
-| Behavior | What it does |
-| --- | --- |
-| `@jeremy/mere-dev` | Runs `mere dev` on a recipe: `validate`, `build`, `importOutputs`, `hash`, and the signing-key and build-log helpers. Downloads and checksums `mere` itself. |
+| Behavior                   | What it does                                                                                                                                                                                                 |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `@jeremy/mere-dev`         | Runs `mere dev` on a recipe: `validate`, `build`, `importOutputs`, `hash`, and the signing-key and build-log helpers. Downloads and checksums `mere` itself.                                                 |
 | `@jeremy/mere-dev/recipes` | Reads the recipe tree: `scan`, `read`, and the edits a version bump needs (`setVersion`, `bumpRelease`, `workspace`, `cleanWorktree`, `dependents`, `recordReviewNotes`, `summarize`). It never runs `mere`. |
-| `@jeremy/mere-dev/source` | Looks up the newest upstream version of each recipe (GitHub tags and releases, then Anitya), and downloads and hashes sources for a bump. |
+| `@jeremy/mere-dev/source`  | Looks up the newest upstream version of each recipe (GitHub tags and releases, then Anitya), and downloads and hashes sources for a bump.                                                                    |
 
 `recipe-scan` reports upstream drift. `recipe-bump`, `recipe-rebuild`, and
 `merelinux-change` hand implementation-ready changes to `@jeremy/mere-delivery`.
 `recipe-candidate-smoke` tests a signed release candidate without delivering it.
 
-The delivery workflows prefer a recipe's installed-package QEMU smoke declaration.
-`@jeremy/mere-shell` is the fallback for recipes without a declaration.
-`mere dev build`
-manages its own namespace, so building inside `mere shell` would nest namespaces
-and conflict; that is why the build commands here run `mere` directly.
+The delivery workflows prefer a recipe's installed-package QEMU smoke
+declaration. `@jeremy/mere-shell` is the fallback for recipes without a
+declaration. `mere dev build` manages its own namespace, so building inside
+`mere shell` would nest namespaces and conflict; that is why the build commands
+here run `mere` directly.
 
 ## Failure behavior
 
 `validate`, `build`, and `importOutputs` record their result and then **fail the
 method** when `mere` fails, so a workflow step stops at the first problem and no
 separate assert step is needed. The record is kept either way. `build` also
-fails when it succeeds but exports no packages, and it clears earlier exports
-of the same recipe first so a stale export cannot pass for this one.
+fails when it succeeds but exports no packages, and it clears earlier exports of
+the same recipe first so a stale export cannot pass for this one.
 
 A failed build records `failingPhase` and `errorLine` (mere's first error), the
 last 60 lines of output, and the build log as a file.
@@ -51,7 +51,12 @@ failure the failing phase and error line. `noCache` (default true) passes
 
 ### validate and importOutputs
 
-`validate` runs `mere dev validate` against a recipe without building it (same `recipe` and `checkoutPath` arguments as `build`). `importOutputs` explicitly signs and imports archives already produced in this workflow's dedicated root into its named local development repository. Together with `@jeremy/mere-shell` pointed at the same root, they support the Mere recipe contribution path without installing anything into the host profile.
+`validate` runs `mere dev validate` against a recipe without building it (same
+`recipe` and `checkoutPath` arguments as `build`). `importOutputs` explicitly
+signs and imports archives already produced in this workflow's dedicated root
+into its named local development repository. Together with `@jeremy/mere-shell`
+pointed at the same root, they support the Mere recipe contribution path without
+installing anything into the host profile.
 
 ```sh
 swamp model method run mere-dev validate \
@@ -61,7 +66,9 @@ swamp model method run mere-dev importOutputs --input repository=local
 
 ### hash
 
-`hash` returns the canonical BLAKE3 digest separately from the source path. It accepts either the normal `digest  path` output or digest-only output from `mere dev hash`.
+`hash` returns the canonical BLAKE3 digest separately from the source path. It
+accepts either the normal `digest  path` output or digest-only output from
+`mere dev hash`.
 
 ```sh
 swamp model method run mere-dev hash \
@@ -70,9 +77,15 @@ swamp model method run mere-dev hash \
 
 ### keyStatus and generateSigningKey
 
-`keyStatus` checks the standard development signing-key path (`~/.mere/keys/mere.key`) without reading or exposing key material. `build` performs this same preflight before starting a costly recipe build. If absent, it returns the path and the exact `mere dev key generate` remediation instead of misreporting a package-cache filesystem failure.
+`keyStatus` checks the standard development signing-key path
+(`~/.mere/keys/mere.key`) without reading or exposing key material. `build`
+performs this same preflight before starting a costly recipe build. If absent,
+it returns the path and the exact `mere dev key generate` remediation instead of
+misreporting a package-cache filesystem failure.
 
-`generateSigningKey` is deliberately separate and explicit: it creates an Ed25519 private key at that standard path only when it is absent. Use it only after approving creation of local signing material.
+`generateSigningKey` is deliberately separate and explicit: it creates an
+Ed25519 private key at that standard path only when it is absent. Use it only
+after approving creation of local signing material.
 
 ```sh
 swamp model method run mere-dev keyStatus
@@ -81,13 +94,15 @@ swamp model method run mere-dev generateSigningKey
 
 ### devLog
 
-Read the most recent build log from the dev workspace. Useful after a failed build.
+Read the most recent build log from the dev workspace. Useful after a failed
+build.
 
 ```sh
 swamp model method run mere-dev devLog --arg recipe="dinit" --arg tail=50
 ```
 
-`mereBinaryPath` is useful when the exact Mere version is a local build that has not been released yet:
+`mereBinaryPath` is useful when the exact Mere version is a local build that has
+not been released yet:
 
 ```sh
 swamp model create @jeremy/mere-dev mere-local \
@@ -95,13 +110,14 @@ swamp model create @jeremy/mere-dev mere-local \
   --global-arg mereBinaryPath=/path/to/mere \
   --global-arg mereRoot=/tmp/mere-dev-root
 ```
+
 ## Global arguments
 
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `mereVersion` | `"latest"` | Mere version to use. Resolves from the GitHub releases API. |
-| `mereBinaryPath` | `""` | Optional existing Mere binary; when set, skips download and runs that exact binary. |
-| `mereRoot` | auto | Dedicated root path. Defaults to `$SWAMP_REPO_DIR/.swamp/mere-dev/root`. |
+| Argument         | Default    | Description                                                                         |
+| ---------------- | ---------- | ----------------------------------------------------------------------------------- |
+| `mereVersion`    | `"latest"` | Mere version to use. Resolves from the GitHub releases API.                         |
+| `mereBinaryPath` | `""`       | Optional existing Mere binary; when set, skips download and runs that exact binary. |
+| `mereRoot`       | auto       | Dedicated root path. Defaults to `$SWAMP_REPO_DIR/.swamp/mere-dev/root`.            |
 
 ## Scanning for updates
 
@@ -119,8 +135,8 @@ swamp report get @jeremy/mere-dev/upstream-drift \
 ## Testing a signed candidate in QEMU
 
 Run `recipe-candidate-smoke` on a trusted local Mere Linux checkout with a
-`smoke.json` beside the selected recipe. The workflow requires Linux x86_64,
-a verified static Mere binary, and the checkout's
+`smoke.json` beside the selected recipe. The workflow requires Linux x86_64, a
+verified static Mere binary, and the checkout's
 [QEMU smoke-test tools](https://github.com/jhuntwork/merelinux/blob/main/test/qemu/README.md#recipe-local-installed-package-smoke-tests).
 
 ```sh
@@ -144,8 +160,8 @@ home and build root before booting QEMU. The checkout's runner checks the
 installed store object and exact archive SHA-256 before running the test.
 `signed-candidate` and `candidate-smoke` records point to the archive, serial
 log, resolved profile, and (when prepared automatically) the dependency snapshot
-and its checksums. Local evidence lives under
-`.swamp/mere-dev/candidate-smoke/` and is not removed when the records expire.
+and its checksums. Local evidence lives under `.swamp/mere-dev/candidate-smoke/`
+and is not removed when the records expire.
 
 This workflow does not use the host's Mere signing key, publish packages, or
 open a pull request. It uses the shared Mere command runner with fixed argv, a
@@ -160,8 +176,8 @@ directories. Use it on maintainer-selected checkouts.
 committed Mere Linux checkout. It runs the installed QEMU test if the recipe has
 `smoke.json`; otherwise it records `not-required`, which the verifier accepts
 only when its independent policy permits. Mere runs the recipe's own build
-phases; this workflow does not yet emit separate named recipe-check results.
-Use it with a verification policy that requires no additional named checks.
+phases; this workflow does not yet emit separate named recipe-check results. Use
+it with a verification policy that requires no additional named checks.
 
 ```sh
 swamp workflow run @jeremy/mere-dev/recipe-candidate-validation \
@@ -182,18 +198,18 @@ configure the signer with `tlog=false`.
 
 The last step signs a statement derived from this run's successful validation,
 build and optional smoke records. `lifecycle-statement` points to the statement
-and detached bundle paths; only a successful sign step completes the proof.
-The workflow never pushes evidence, opens PRs, or publishes packages. The
-verifier and the required inputs are described in
+and detached bundle paths; only a successful sign step completes the proof. The
+workflow never pushes evidence, opens PRs, or publishes packages. The verifier
+and the required inputs are described in
 [Mere Linux's attestation format](https://github.com/jhuntwork/merelinux/blob/main/docs/recipe-development-attestations.md).
 The source, archive and signature are distinct: only the attestation key is a
 verifier trust root.
 
-The workflow fingerprint is `lifecycle-workflow-sha256.txt`. It hashes a
-sorted `sha256sum` manifest of the workflow YAML, the extension manifest,
-`mod.ts`, `candidate_smoke.ts`, `lifecycle_evidence.ts`, and the non-test
-TypeScript files in `lib/`. The contract test checks that the file matches.
-Run-local build artifacts and logs live under `.swamp/mere-dev/lifecycle/`.
+The workflow fingerprint is `lifecycle-workflow-sha256.txt`. It hashes a sorted
+`sha256sum` manifest of the workflow YAML, the extension manifest, `mod.ts`,
+`candidate_smoke.ts`, `lifecycle_evidence.ts`, and the non-test TypeScript files
+in `lib/`. The contract test checks that the file matches. Run-local build
+artifacts and logs live under `.swamp/mere-dev/lifecycle/`.
 
 ## Bumping and rebuilding
 
@@ -207,11 +223,11 @@ then hands the change to `@jeremy/mere-delivery/deliver-change`. Create a
 
 `recipe-bump` and `merelinux-change` call `recipe-installed-smoke` with the
 build record from the current run. If `smoke.json` is present, QEMU tests the
-imported archive matching that build's SHA-256, without rebuilding it. The
-QEMU check requires Linux x86_64 and a static Mere binary; use
+imported archive matching that build's SHA-256, without rebuilding it. The QEMU
+check requires Linux x86_64 and a static Mere binary; use
 `smokeDependenciesPath` to replay a saved snapshot instead of resolving against
-the current public repository. A missing dependency or invalid declaration fails the check rather than
-falling back to another test.
+the current public repository. A missing dependency or invalid declaration fails
+the check rather than falling back to another test.
 
 Without `smoke.json`, supply the legacy package list and exact argv and bind
 `@jeremy/mere-shell` to the same Mere root and version. The package list must
@@ -231,16 +247,15 @@ After the smoke test, `recipe-bump` suspends at `approve-review-notes`. Whoever
 is driving the run reads the upstream changelog in the source archive (under
 `.swamp/mere/downloads`, named by the `blake3After` of the recorded change) and
 runs `recordReviewNotes` with the file's path in the archive and the entries a
-reviewer needs. Each entry is a quote with the release it comes from. The
-method extracts the file from the archive the build used and refuses an entry
-that is not in it, comparing with whitespace collapsed and nothing else, so a
-reworded entry fails. It also refuses an entry with an `@mention`, a `#number`
-or a code fence, which would notify a stranger or link an unrelated issue.
-`summarize` puts the entries, grouped by release, into the commit body followed
-by the release link, and records the same text as upstream `maintainerContext`.
-Approve the step and resume the run. `--input reviewNotes=false` skips the pause
-for an unattended run, and the commit body is then only the upstream release
-link.
+reviewer needs. Each entry is a quote with the release it comes from. The method
+extracts the file from the archive the build used and refuses an entry that is
+not in it, comparing with whitespace collapsed and nothing else, so a reworded
+entry fails. It also refuses an entry with an `@mention`, a `#number` or a code
+fence, which would notify a stranger or link an unrelated issue. `summarize`
+puts the entries, grouped by release, into the commit body followed by the
+release link, and records the same text as upstream `maintainerContext`. Approve
+the step and resume the run. `--input reviewNotes=false` skips the pause for an
+unattended run, and the commit body is then only the upstream release link.
 
 `recipe-rebuild` increments a recipe's release number and rebuilds it; you must
 give a `reason`, which becomes the problem field in the structured pull-request
@@ -256,18 +271,20 @@ recipe contribution path before review delivery:
 1. validate the selected `recipe.kdl`;
 2. build it in Mere's isolated build environment;
 3. import the built outputs into a named local repository;
-4. install an explicit package set into an isolated `@jeremy/mere-shell` profile;
+4. install an explicit package set into an isolated `@jeremy/mere-shell`
+   profile;
 5. run an exact argv smoke check without shell interpretation;
-6. commit only approved paths, push without force,
-   and create and read back a pull request.
+6. commit only approved paths, push without force, and create and read back a
+   pull request.
 
 The workflow intentionally packages no model instances, repository credentials,
 or vault values. Before running it, create:
 
 - an `@jeremy/mere-dev` binding (default name `merelinux-recipe-validation`);
 - an `@jeremy/mere-shell` binding (default name `merelinux-recipe-smoke`) using
-  the same `mereRoot` and Mere version; pin both bindings when reproducibility is
-  required, while `latest` resolves from the same hosted GitHub release source;
+  the same `mereRoot` and Mere version; pin both bindings when reproducibility
+  is required, while `latest` resolves from the same hosted GitHub release
+  source;
 - an `@jeremy/github-pr` binding (default name `merelinux-pr`) scoped to
   `jhuntwork/merelinux` and the operator's vault credential.
 
@@ -281,8 +298,11 @@ issue.
 
 1. Downloads the mere binary (cached by version)
 2. Initializes a dedicated root with store, config, and repository public keys
-3. Preflights the user-owned development signing key at `~/.mere/keys/mere.key` when signing is required
-4. Validates/builds recipes and can import the resulting archives into an isolated local repository
+3. Preflights the user-owned development signing key at `~/.mere/keys/mere.key`
+   when signing is required
+4. Validates/builds recipes and can import the resulting archives into an
+   isolated local repository
 5. Captures stdout/stderr and returns structured results
 
-The build root is isolated, but Mere's development signing key is intentionally user-owned rather than silently generated by a build.
+The build root is isolated, but Mere's development signing key is intentionally
+user-owned rather than silently generated by a build.

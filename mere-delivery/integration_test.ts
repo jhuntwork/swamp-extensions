@@ -236,7 +236,8 @@ Deno.test("the workflow refuses validation evidence copied into the rationale", 
     await repoWithExtensions(dir);
     const subject = "Add a package";
     const checkDetail = "The build passed.";
-    const rationale = `The package adds the runtime dependency.\n\n${checkDetail}`;
+    const rationale =
+      `The package adds the runtime dependency.\n\n${checkDetail}`;
     const { remote, work, base, sh } = await fixture(
       dir,
       `${subject}\n\n${rationale}`,
@@ -247,7 +248,8 @@ Deno.test("the workflow refuses validation evidence copied into the rationale", 
       rationale,
       checkDetail,
     });
-    const find = (name: string) => stepsOf(run).find((step) => step.name === name);
+    const find = (name: string) =>
+      stepsOf(run).find((step) => step.name === name);
     assertEquals(find("compose-text")?.status, "succeeded");
     assertEquals(find("prepare-body")?.status, "succeeded");
     assertEquals(find("assert-text-contract")?.status, "failed");
@@ -277,17 +279,29 @@ Deno.test("the delivery composes commit and PR text from title and rationale", a
       rationale,
       checkDetail,
     });
-    const find = (name: string) => stepsOf(run).find((step) => step.name === name);
+    const find = (name: string) =>
+      stepsOf(run).find((step) => step.name === name);
     assertEquals(find("compose-text")?.status, "succeeded");
     assertEquals(find("prepare-body")?.status, "succeeded");
     assertEquals(find("assert-text-contract")?.status, "succeeded");
     assertEquals(find("check-description")?.status, "succeeded");
     assertEquals(find("commit")?.status, "succeeded");
     assertEquals(find("push")?.status, "succeeded");
-    assertEquals(find("compose-text")?.outputs?.commitMessage, `${subject}\n\n${rationale}`);
+    assertEquals(
+      find("compose-text")?.outputs?.commitMessage,
+      `${subject}\n\n${rationale}`,
+    );
     assertEquals(find("prepare-body")?.outputs?.body, rationale);
-    assertEquals(String(find("compose-text")?.outputs?.commitMessage).includes(checkDetail), false);
-    assertEquals(String(find("prepare-body")?.outputs?.body).includes(checkDetail), false);
+    assertEquals(
+      String(find("compose-text")?.outputs?.commitMessage).includes(
+        checkDetail,
+      ),
+      false,
+    );
+    assertEquals(
+      String(find("prepare-body")?.outputs?.body).includes(checkDetail),
+      false,
+    );
     assertEquals(await sh(remote, "branch", "--list", "bump-x-2") !== "", true);
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -308,7 +322,8 @@ Deno.test("a fixes issue action uses the closing reference from the commit body"
       issue: 42,
       issueAction: "fixes",
     });
-    const find = (name: string) => stepsOf(run).find((step) => step.name === name);
+    const find = (name: string) =>
+      stepsOf(run).find((step) => step.name === name);
     assertEquals(run.status, "failed");
     assertEquals(find("prepare-body")?.status, "succeeded");
     assertEquals(find("check-message")?.status, "succeeded");

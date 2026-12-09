@@ -9,15 +9,15 @@ The rules live in `profiles.ts` as plain data, one profile per repository. To
 change a rule, edit the profile, bump the extension version, and publish; every
 delivery that names the profile follows the new rule.
 
-| Rule | `mere` (package manager) | `merelinux` (recipes) |
-| --- | --- | --- |
-| Subject length | 80 | 69 |
-| PR description | Exact commit body, including an empty body | Exact commit body, including an empty body |
-| Bare subject required | None | None |
-| Trailers (`Co-authored-by`, ...) | Refused | Refused |
-| Status claims | Refused | Refused |
-| Conventional-commit prefixes (`fix:`, `feat(scope)!:`, ...) | Refused | Refused |
-| Branch name | lowercase words joined by `-` | lowercase, digits, `.`, `_`, `-` |
+| Rule                                                        | `mere` (package manager)                   | `merelinux` (recipes)                      |
+| ----------------------------------------------------------- | ------------------------------------------ | ------------------------------------------ |
+| Subject length                                              | 80                                         | 69                                         |
+| PR description                                              | Exact commit body, including an empty body | Exact commit body, including an empty body |
+| Bare subject required                                       | None                                       | None                                       |
+| Trailers (`Co-authored-by`, ...)                            | Refused                                    | Refused                                    |
+| Status claims                                               | Refused                                    | Refused                                    |
+| Conventional-commit prefixes (`fix:`, `feat(scope)!:`, ...) | Refused                                    | Refused                                    |
+| Branch name                                                 | lowercase words joined by `-`              | lowercase, digits, `.`, `_`, `-`           |
 
 Both profiles also require the pull request title to equal the commit subject.
 
@@ -98,10 +98,10 @@ swamp workflow run @jeremy/mere-delivery/deliver-change \
 ```
 
 When `issue` is set, include the issue reference in the commit body. With
-`issueAction: reference`, the body must cite the issue without a closing keyword.
-With `issueAction: fixes`, the body must contain the canonical `Fixes #N`
-reference. The default is `reference`; an issue number alone never closes an
-issue.
+`issueAction: reference`, the body must cite the issue without a closing
+keyword. With `issueAction: fixes`, the body must contain the canonical
+`Fixes #N` reference. The default is `reference`; an issue number alone never
+closes an issue.
 
 The workflow never merges. It carries no credentials; the caller supplies a
 vault-backed `@jeremy/github-pr` binding as `prBinding`.

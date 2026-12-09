@@ -43,7 +43,6 @@ adapter preserves and transports that already-validated body without rewriting
 it. Rationale belongs in the commit body so the review description is populated
 automatically.
 
-
 Use this model at the end of a repository-owned workflow:
 
 ```text

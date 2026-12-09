@@ -44,13 +44,16 @@ Deno.test("findOutputDir does not match another release or recipe", async () => 
 
 Deno.test("findOutputDir reports a missing root and an ambiguous tuple", async () => {
   assertEquals(await findOutputDir("/nonexistent/outputs", "x-1-1"), undefined);
-  await withOutputs({ "x-1-1-x86_64": [], "x-1-1-aarch64": [] }, async (root) => {
-    await assertRejects(
-      () => findOutputDir(root, "x-1-1"),
-      Error,
-      "more than one output directory",
-    );
-  });
+  await withOutputs(
+    { "x-1-1-x86_64": [], "x-1-1-aarch64": [] },
+    async (root) => {
+      await assertRejects(
+        () => findOutputDir(root, "x-1-1"),
+        Error,
+        "more than one output directory",
+      );
+    },
+  );
 });
 
 Deno.test("listOutputs reads package, content id, hash and size from each archive", async () => {
@@ -61,7 +64,9 @@ Deno.test("listOutputs reads package, content id, hash and size from each archiv
       "README.txt",
     ],
   }, async (root) => {
-    const outputs = await listOutputs(join(root, "linux-firmware-20260519-1-any"));
+    const outputs = await listOutputs(
+      join(root, "linux-firmware-20260519-1-any"),
+    );
     assertEquals(outputs.map((o) => o.package), [
       "linux-firmware",
       "linux-firmware-amd",
@@ -73,7 +78,8 @@ Deno.test("listOutputs reads package, content id, hash and size from each archiv
 });
 
 Deno.test("diagnose names the failing phase and mere's first error", () => {
-  const tail = `prepare inih-62\nerror prepare failed\n  error: blake3 mismatch for x\n`;
+  const tail =
+    `prepare inih-62\nerror prepare failed\n  error: blake3 mismatch for x\n`;
   assertEquals(diagnose(tail), {
     failingPhase: "prepare",
     errorLine: "error: blake3 mismatch for x",
