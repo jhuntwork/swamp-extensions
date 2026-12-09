@@ -1,0 +1,26 @@
+manifestVersion: 1
+name: "@jeremy/mere-pins"
+version: "2026.12.09.1"
+description: >
+  Report which Mere release swamp behaviors use, and approve a new release for
+  tracking behaviors only after a canary recipe validates and builds with it.
+repository: "https://github.com/jhuntwork/swamp-extensions"
+license: MIT
+paths:
+  base: manifest
+models:
+  - mod.ts
+workflows: []
+vaults: []
+drivers: []
+datastores: []
+reports: []
+additionalFiles:
+  - README.md
+  - LICENSE.txt
+labels:
+  - mere
+  - release
+  - pinning
+dependencies:
+  - "@jeremy/mere-dev"
