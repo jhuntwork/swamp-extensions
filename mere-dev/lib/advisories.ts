@@ -247,6 +247,12 @@ export async function ghsaFixedBetween(
         { headers },
       );
       all.push(...reply.json as GithubAdvisory[]);
+      if (
+        reply.next && new URL(reply.next).origin !== new URL(base).origin
+      ) {
+        // The token travels with every request; never send it elsewhere.
+        throw new Error("pagination link leaves the GitHub API host");
+      }
       url = reply.next;
     }
     const advisories: Advisory[] = [];
