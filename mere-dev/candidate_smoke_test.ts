@@ -1,38 +1,141 @@
-import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertThrows,
+} from "jsr:@std/assert@1.0.19";
 import { parse } from "jsr:@std/yaml@1.0.12";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { candidateContentHash, extension } from "./candidate_smoke.ts";
+import {
+  assertCandidatesResolved,
+  candidateSet,
+  extension,
+} from "./candidate_smoke.ts";
 
-Deno.test("dependency preflight pins the archive identity, not a matching version or another architecture", async () => {
+function repositoryDatabase(
+  path: string,
+  rows: [string, string, number, string, string, string][],
+) {
+  using db = new DatabaseSync(path);
+  db.exec(
+    "CREATE TABLE packages(name TEXT, version TEXT, release INTEGER, arch TEXT, archive_hash TEXT, content_hash TEXT)",
+  );
+  const add = db.prepare("INSERT INTO packages VALUES (?, ?, ?, ?, ?, ?)");
+  for (const row of rows) add.run(...row);
+}
+
+Deno.test("candidate identity comes from the repository metadata, x86_64 only", async () => {
   const dir = await Deno.makeTempDir();
   try {
     const path = join(dir, "repo.db");
-    using db = new DatabaseSync(path);
-    db.exec(
-      "CREATE TABLE packages(name TEXT, arch TEXT, archive_hash TEXT, content_hash TEXT)",
-    );
-    const add = db.prepare("INSERT INTO packages VALUES (?, ?, ?, ?)");
-    add.run("python", "aarch64", "a".repeat(64), "b".repeat(64));
-    add.run("python", "x86_64", "d".repeat(64), "e".repeat(64));
-    add.run("python", "x86_64", "a".repeat(64), "c".repeat(64));
-    assertEquals(
-      candidateContentHash(path, "python", "a".repeat(64)),
-      "c".repeat(64),
-    );
-    add.run("python", "x86_64", "a".repeat(64), "f".repeat(64));
+    repositoryDatabase(path, [
+      ["dbus", "1.16.6", 1, "x86_64", "a".repeat(64), "b".repeat(64)],
+      ["libdbus", "1.16.6", 1, "x86_64", "c".repeat(64), "d".repeat(64)],
+      ["dbus", "1.16.6", 1, "aarch64", "e".repeat(64), "f".repeat(64)],
+    ]);
+    assertEquals(candidateSet(path, "1.16.6-1"), [
+      {
+        name: "dbus",
+        archiveHash: "a".repeat(64),
+        contentHash: "b".repeat(64),
+        fileName: `dbus-1.16.6-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`,
+      },
+      {
+        name: "libdbus",
+        archiveHash: "c".repeat(64),
+        contentHash: "d".repeat(64),
+        fileName: `libdbus-1.16.6-1-x86_64-${"c".repeat(64)}.pkg.tar.zst`,
+      },
+    ]);
     await assertRejects(
       async () => {
         await Promise.resolve();
-        candidateContentHash(path, "python", "a".repeat(64));
+        candidateSet(path, "1.16.6-2");
       },
       Error,
-      "uniquely identify",
+      "expected 1.16.6-2",
+    );
+    repositoryDatabase(join(dir, "dup.db"), [
+      ["dbus", "1.0", 1, "x86_64", "a".repeat(64), "b".repeat(64)],
+      ["dbus", "1.0", 1, "x86_64", "c".repeat(64), "d".repeat(64)],
+    ]);
+    await assertRejects(
+      async () => {
+        await Promise.resolve();
+        candidateSet(join(dir, "dup.db"), "1.0-1");
+      },
+      Error,
+      "more than once",
     );
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("a resolution that uses a public sibling of this build is rejected", () => {
+  const members = [
+    {
+      name: "dbus",
+      archiveHash: "a".repeat(64),
+      contentHash: "b".repeat(64),
+      fileName: "dbus",
+    },
+    {
+      name: "libdbus",
+      archiveHash: "c".repeat(64),
+      contentHash: "d".repeat(64),
+      fileName: "libdbus",
+    },
+  ];
+  const profile = (dbus: string, libdbus?: string) =>
+    [
+      "profile {",
+      `    package "dbus" version="1.16.6" release=1 content-hash="${dbus}" requested=#true`,
+      `    package "expat" version="2.7.5" release=1 content-hash="${
+        "9".repeat(64)
+      }" requested=#false`,
+      ...(libdbus
+        ? [
+          `    package "libdbus" version="1.16.6" release=1 content-hash="${libdbus}" requested=#false`,
+        ]
+        : []),
+      "}",
+    ].join("\n");
+  assertCandidatesResolved(
+    profile("b".repeat(64), "d".repeat(64)),
+    members,
+    "dbus",
+  );
+  // A sibling the resolution did not need is fine.
+  assertCandidatesResolved(profile("b".repeat(64)), members, "dbus");
+  assertThrows(
+    () =>
+      assertCandidatesResolved(
+        profile("b".repeat(64), "7".repeat(64)),
+        members,
+        "dbus",
+      ),
+    Error,
+    "different libdbus",
+  );
+  assertThrows(
+    () => assertCandidatesResolved(profile("8".repeat(64)), members, "dbus"),
+    Error,
+    "different dbus",
+  );
+  assertThrows(
+    () =>
+      assertCandidatesResolved(
+        'profile {\n    package "expat" version="2" release=1 content-hash="' +
+          "9".repeat(64) + '" requested=#true\n}',
+        members,
+        "dbus",
+      ),
+    Error,
+    "did not select the candidate",
+  );
 });
 
 const methods = extension.methods[0];
@@ -41,7 +144,7 @@ const sha256 = (bytes: Uint8Array) =>
 const publicKey = "fixture public key";
 const payload = "fixture candidate archive";
 
-type Mode = "ok" | "build-fails" | "import-changes-archive";
+type Mode = "ok" | "build-fails" | "import-changes-archive" | "with-library";
 
 async function withMereFixture(
   mode: Mode,
@@ -74,6 +177,24 @@ async function withMereFixture(
     );
     const mereBinaryPath = join(dir, "fixture-mere");
     const filename = `htop-1.0-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`;
+    // The fixture's signed metadata, copied in by the fake `dev import`.
+    const metadata = join(dir, "fixture-repo.db");
+    const libraryFile = `libhtop-1.0-1-x86_64-${"c".repeat(64)}.pkg.tar.zst`;
+    repositoryDatabase(metadata, [
+      ["htop", "1.0", 1, "x86_64", "a".repeat(64), "b".repeat(64)],
+      ...(mode === "with-library"
+        ? [
+          ["libhtop", "1.0", 1, "x86_64", "c".repeat(64), "d".repeat(64)] as [
+            string,
+            string,
+            number,
+            string,
+            string,
+            string,
+          ],
+        ]
+        : []),
+    ]);
     // Emulate just filesystem outcomes. The real Mere/QEMU run exercises
     // archive signatures, installed content hashes and command execution.
     await Deno.writeTextFile(
@@ -100,15 +221,21 @@ async function withMereFixture(
         mode === "build-fails"
           ? "    exit 17"
           : `    printf '%s' '${payload}' > "$root/mere/dev/outputs/fixture/${filename}"`,
+        ...(mode === "with-library"
+          ? [
+            `    printf 'library payload' > "$root/mere/dev/outputs/fixture/${libraryFile}"`,
+          ]
+          : []),
         "    ;;",
         '  "dev import")',
         '    test -f "$HOME/.mere/keys/mere.key"',
         '    path="$root/mere/dev/repo/local"',
         '    mkdir -p "$path/packages"',
-        '    touch "$path/repo.db" "$path/repo.db.sig"',
+        `    cp "${metadata}" "$path/repo.db"`,
+        '    touch "$path/repo.db.sig"',
         mode === "import-changes-archive"
           ? `    printf 'different' > "$path/packages/${filename}" ;;`
-          : '    cp "$4" "$path/packages/" ;;',
+          : '    cp "$root"/mere/dev/outputs/*/*.pkg.tar.zst "$path/packages/" ;;',
         "  *) exit 2 ;;",
         "esac",
         "",
@@ -183,6 +310,30 @@ Deno.test("candidate build retains exact archive and public key but discards bui
     );
     assertEquals(await Deno.readTextFile(String(saved.archive)), payload);
     assertEquals(await Deno.readTextFile(String(saved.publicKey)), publicKey);
+  });
+});
+
+Deno.test("a candidate build imports every package and records the others as companions", async () => {
+  await withMereFixture("with-library", async (_dir, input) => {
+    let saved: Record<string, unknown> | undefined;
+    await methods.buildSignedCandidate.execute({ input, timeoutMinutes: 1 }, {
+      logger: { info: () => {} },
+      writeResource: (_spec, _name, attributes) => {
+        saved = attributes as Record<string, unknown>;
+        return Promise.resolve({ name: "signed-candidate" });
+      },
+    });
+    assert(saved);
+    assertEquals(saved.companions, [{
+      package: "libhtop",
+      archiveSha256: sha256(new TextEncoder().encode("library payload")),
+    }]);
+    assertEquals(
+      String(saved.archive).endsWith(
+        `htop-1.0-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`,
+      ),
+      true,
+    );
   });
 });
 
@@ -274,6 +425,13 @@ Deno.test("installed QEMU smoke uses the recorded imported archive, not another 
       const fileName = `htop-1.0-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`;
       const archive = join(repository, "packages", fileName);
       await Deno.writeTextFile(archive, payload);
+      const libraryName = `libhtop-1.0-1-x86_64-${"c".repeat(64)}.pkg.tar.zst`;
+      const library = join(repository, "packages", libraryName);
+      await Deno.writeTextFile(library, "fixture companion archive");
+      repositoryDatabase(join(repository, "repo.db"), [
+        ["htop", "1.0", 1, "x86_64", "a".repeat(64), "b".repeat(64)],
+        ["libhtop", "1.0", 1, "x86_64", "c".repeat(64), "d".repeat(64)],
+      ]);
       await Deno.mkdir(join(dir, ".mere", "keys"), { recursive: true });
       await Deno.writeTextFile(
         join(dir, ".mere", "keys", "mere.pub"),
@@ -297,6 +455,10 @@ Deno.test("installed QEMU smoke uses the recorded imported archive, not another 
             package: "htop",
             fileName,
             sha256: sha256(await Deno.readFile(archive)),
+          }, {
+            package: "libhtop",
+            fileName: libraryName,
+            sha256: sha256(await Deno.readFile(library)),
           }],
         },
       };
@@ -307,11 +469,20 @@ Deno.test("installed QEMU smoke uses the recorded imported archive, not another 
       const result = await methods.planInstalledSmoke.execute(args, context);
       const planned = result.dataHandles[0] as {
         mode: string;
-        built: { archive: string; archiveSha256: string };
+        built: {
+          archive: string;
+          archiveSha256: string;
+          companions: { package: string; archiveSha256: string }[];
+        };
       };
       assertEquals(planned.mode, "qemu");
       assertEquals(planned.built.archive, archive);
       assertEquals(planned.built.archiveSha256, args.build.outputs[0].sha256);
+      // The rest of the build travels with the smoked package, pinned by digest.
+      assertEquals(planned.built.companions, [{
+        package: "libhtop",
+        archiveSha256: args.build.outputs[1].sha256,
+      }]);
       await Deno.writeTextFile(archive, "substituted archive");
       await assertRejects(
         () => methods.planInstalledSmoke.execute(args, context),

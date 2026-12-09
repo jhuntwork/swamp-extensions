@@ -179,15 +179,20 @@ swamp workflow run @jeremy/mere-dev/recipe-candidate-smoke \
 
 By default, the host resolves the exact candidate with Mere against the public
 repository, then saves the verified signed metadata and only the downloaded
-runtime dependency archives. The temporary resolution store is removed before
+runtime dependency archives. A recipe whose packages need each other, such as
+`dbus` and `libdbus`, is smoked with all of its packages in the candidate
+repository. Package identity comes from the signed repository metadata, each
+archive is pinned by its recorded SHA-256, and the run fails if the resolution
+uses a package of the build that is not the candidate's. The public
+dependency snapshot never contains a candidate archive. The temporary resolution store is removed before
 QEMU boots. The guest has no network access. To replay a snapshot, set
 `dependenciesPath` to its directory (`repo.db`, `repo.db.sig`, and the archives
 in `packages/`). The `buildTimeoutMinutes` input defaults to 15 (maximum 60).
 
 The workflow checks the declaration, validates and builds in a private Mere
-root, and imports the declared package using a disposable development key. It
-retains the signed repository and build logs, then removes the private signing
-home and build root before booting QEMU. The checkout's runner checks the
+root, and imports every package the recipe built using a disposable development
+key. It retains the signed repository and build logs, then removes the private
+signing home and build root before booting QEMU. The checkout's runner checks the
 installed store object and exact archive SHA-256 before running the test.
 `signed-candidate` and `candidate-smoke` records point to the archive, serial
 log, resolved profile, and (when prepared automatically) the dependency snapshot
