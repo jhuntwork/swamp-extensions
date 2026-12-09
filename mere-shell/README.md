@@ -1,8 +1,8 @@
 # @jeremy/mere-shell
 
-Execute typed commands inside a [Mere Linux](https://merelinux.org) shell namespace
-with isolated package sets. The extension verifies a downloaded Mere binary
-against its release `SHA256SUMS` manifest (or an explicit SHA-256 pin),
+Execute typed commands inside a [Mere Linux](https://merelinux.org) shell
+namespace with isolated package sets. The extension verifies a downloaded Mere
+binary against its release `SHA256SUMS` manifest (or an explicit SHA-256 pin),
 propagates model cancellation to every subprocess, and captures structured
 output.
 
@@ -37,19 +37,19 @@ swamp model method run my-mere-shell run \
   --input 'workdir=/home/user/project'
 ```
 
-`workdir` must be an absolute path that exists inside the namespace. `mere shell`
-shares `/home`, `/var`, `/run`, and `/dev` with the host and takes `/`, `/usr`,
-`/etc`, and the other system directories from the profile. `/tmp` is a fresh
-private tmpfs, so a directory below `/tmp` on the host does not exist there, and
-`/mnt`, `/sys`, and `/boot` are not mounted. Those are refused before any
-download, naming where to move the directory. Symlinks are resolved first, so a
-link into `/tmp` is refused too. Anything else is passed to `mere`.
+`workdir` must be an absolute path that exists inside the namespace.
+`mere shell` shares `/home`, `/var`, `/run`, and `/dev` with the host and takes
+`/`, `/usr`, `/etc`, and the other system directories from the profile. `/tmp`
+is a fresh private tmpfs, so a directory below `/tmp` on the host does not exist
+there, and `/mnt`, `/sys`, and `/boot` are not mounted. Those are refused before
+any download, naming where to move the directory. Symlinks are resolved first,
+so a link into `/tmp` is refused too. Anything else is passed to `mere`.
 
 Each entry in `packages` is a package name, or `{ "name": ..., "version": ... }`
 to pin an exact version:
 
 ```bash
-  --input 'packages=["cmake",{"name":"zig","version":"0.17.1"}]'
+--input 'packages=["cmake",{"name":"zig","version":"0.17.1"}]'
 ```
 
 Mere builds the shell from these packages once and reuses it for as long as the
@@ -59,10 +59,10 @@ matters.
 
 ## Upgrading from command strings
 
-Version `2026.08.17.1` replaces the required `command` string with exact
-`argv`. This is intentional: a string cannot preserve argument boundaries and
-made quoted arguments, paths containing spaces, and cancellation behavior
-ambiguous. Replace, for example:
+Version `2026.08.17.1` replaces the required `command` string with exact `argv`.
+This is intentional: a string cannot preserve argument boundaries and made
+quoted arguments, paths containing spaces, and cancellation behavior ambiguous.
+Replace, for example:
 
 ```text
 command="zig build test --summary all"
@@ -80,35 +80,36 @@ Older callers that continue to send `command` will be rejected by this version.
 
 The `result` resource contains:
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `exitCode` | number | Process exit code |
-| `stdout` | string | Standard output; over 1MB, the start and end are kept |
-| `stderr` | string | Standard error; over 1MB, the start and end are kept |
-| `durationMs` | number | Wall-clock execution time |
-| `mereVersion` | string | Actual mere version used |
-| `packages` | (string \| {name, version})[] | Packages installed in the shell, as given |
-| `argv` | string[] | Exact argv to run; `argv[0]` is the executable. |
-| `success` | boolean | True when the command exits successfully. |
-| `error` | string? | Error message if setup failed |
+| Field         | Type                          | Description                                           |
+| ------------- | ----------------------------- | ----------------------------------------------------- |
+| `exitCode`    | number                        | Process exit code                                     |
+| `stdout`      | string                        | Standard output; over 1MB, the start and end are kept |
+| `stderr`      | string                        | Standard error; over 1MB, the start and end are kept  |
+| `durationMs`  | number                        | Wall-clock execution time                             |
+| `mereVersion` | string                        | Actual mere version used                              |
+| `packages`    | (string \| {name, version})[] | Packages installed in the shell, as given             |
+| `argv`        | string[]                      | Exact argv to run; `argv[0]` is the executable.       |
+| `success`     | boolean                       | True when the command exits successfully.             |
+| `error`       | string?                       | Error message if setup failed                         |
 
 ## Global arguments
 
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `mereVersion` | `"latest"` | Mere version to use (`latest` or a pin such as `0.18.2`) |
-| `mereSHA256` | `""` | Optional 64-character SHA-256 pin for the selected architecture binary; otherwise release `SHA256SUMS` is used. |
-| `mereRoot` | `""` | Dedicated root path (empty = auto: `$SWAMP_REPO_DIR/.swamp/mere-shell/root`) |
-| `useHostStore` | `false` | Use the host Mere root (`/`) and share its `/mere/store`; `mereRoot` must be empty or `/`. |
+| Argument       | Default    | Description                                                                                                     |
+| -------------- | ---------- | --------------------------------------------------------------------------------------------------------------- |
+| `mereVersion`  | `"latest"` | Mere version to use (`latest` or a pin such as `0.18.2`)                                                        |
+| `mereSHA256`   | `""`       | Optional 64-character SHA-256 pin for the selected architecture binary; otherwise release `SHA256SUMS` is used. |
+| `mereRoot`     | `""`       | Dedicated root path (empty = auto: `$SWAMP_REPO_DIR/.swamp/mere-shell/root`)                                    |
+| `useHostStore` | `false`    | Use the host Mere root (`/`) and share its `/mere/store`; `mereRoot` must be empty or `/`.                      |
 
-`useHostStore=true` selects `mereRoot=/` and does not create a symlink. Mere 0.23 defines
-`--root PATH` as the physical location of `PATH/mere`, then bind-mounts that directory
-as `/mere` inside `mere shell`. Therefore `--root /` exposes the existing host
-`/mere/store` directly at `/mere/store`. The host root must already be initialized
-and accessible to the invoking user. Do not combine `useHostStore=true` with a
-separate `mereRoot` path. The default (`useHostStore=false`) keeps a real,
-repo-local `${mereRoot}/mere/store`; legacy roots containing the old self-referential
-store symlink are repaired on the next run.
+`useHostStore=true` selects `mereRoot=/` and does not create a symlink. Mere
+0.23 defines `--root PATH` as the physical location of `PATH/mere`, then
+bind-mounts that directory as `/mere` inside `mere shell`. Therefore `--root /`
+exposes the existing host `/mere/store` directly at `/mere/store`. The host root
+must already be initialized and accessible to the invoking user. Do not combine
+`useHostStore=true` with a separate `mereRoot` path. The default
+(`useHostStore=false`) keeps a real, repo-local `${mereRoot}/mere/store`; legacy
+roots containing the old self-referential store symlink are repaired on the next
+run.
 
 ## Use in workflows
 

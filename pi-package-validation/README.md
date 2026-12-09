@@ -1,8 +1,8 @@
 # @jeremy/pi-package-validation
 
-A typed Swamp behavior for validating a Pi package at one exact Git commit.
-It records the package version, declared npm test result, npm pack file
-manifest, deterministic package-content digest, and a bounded native Pi smoke.
+A typed Swamp behavior for validating a Pi package at one exact Git commit. It
+records the package version, declared npm test result, npm pack file manifest,
+deterministic package-content digest, and a bounded native Pi smoke.
 
 The behavior owns validation evidence only. It does not commit, push, publish,
 install, deploy, or invoke an arbitrary command supplied by a caller. Package
@@ -14,8 +14,8 @@ delivery remains a separate workflow.
   declared `npm test` script, reads `npm pack --dry-run --json`, and hashes the
   sorted packed file paths and bytes into a `sha256:` content digest.
 - `native_smoke` checks the same commit and clean tree, then runs Pi with the
-  package loaded and expects the fixed marker
-  `PI-PACKAGE-NATIVE-SMOKE-OK`. It never stores the prompt or response.
+  package loaded and expects the fixed marker `PI-PACKAGE-NATIVE-SMOKE-OK`. It
+  never stores the prompt or response.
 
 The behavior bounds subprocess time, captured output, pack-file count, and
 failure details. It redacts common token and credential forms in diagnostics.
@@ -34,8 +34,10 @@ swamp behavior run kiro-package native_smoke \
   --input expectedCommit=<40-character-commit>
 ```
 
-The expected commit must be a 40- or 64-character Git object ID and must come from the typed Git operation that prepared the attempt-owned checkout. The behavior refuses a dirty checkout or a mismatched
-HEAD, so its evidence cannot be attached to another source tree accidentally.
+The expected commit must be a 40- or 64-character Git object ID and must come
+from the typed Git operation that prepared the attempt-owned checkout. The
+behavior refuses a dirty checkout or a mismatched HEAD, so its evidence cannot
+be attached to another source tree accidentally.
 
 ## Evidence shape
 

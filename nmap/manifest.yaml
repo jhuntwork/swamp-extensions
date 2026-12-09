@@ -1,6 +1,6 @@
 # Read-only; regenerate via 'swamp extension pull'
 manifestVersion: 1
-name: '@jeremy/nmap'
+name: "@jeremy/nmap"
 version: 2026.11.10.1
 description: >
   Network scanning with nmap, stored as structured data for change tracking over
@@ -14,7 +14,7 @@ description: >
   Privileged mode is opt-in: with `privileged=true`, uses SYN scan, ARP
   discovery, and requires nmap to have CAP_NET_RAW or be run as root. The
   default is unprivileged TCP-connect scanning that works anywhere nmap runs.
-repository: 'https://codeberg.org/jhuntwork/swamp-extensions'
+repository: "https://codeberg.org/jhuntwork/swamp-extensions"
 license: MIT
 paths:
   base: manifest
