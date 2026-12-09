@@ -196,10 +196,11 @@ and is not removed when the records expire.
 
 This workflow does not use the host's Mere signing key, publish packages, or
 open a pull request. It uses the shared Mere command runner with fixed argv, a
-cleared environment, and `setsid` from util-linux on the host. Cancellation and
-timeouts stop the command's process group before cleanup. This is not a sandbox
-for untrusted PR code, and abruptly killing Swamp itself can leave temporary
-directories. Use it on maintainer-selected checkouts.
+cleared environment, and `setsid` at `/usr/bin/setsid` or `/bin/setsid` on the
+host (util-linux or BusyBox). Cancellation and timeouts stop the command's
+process group before cleanup. This is not a sandbox for untrusted PR code, and
+abruptly killing Swamp itself can leave temporary directories. Use it on
+maintainer-selected checkouts.
 
 ## Attesting recipe development before delivery
 

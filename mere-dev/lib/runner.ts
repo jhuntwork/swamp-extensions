@@ -1,3 +1,6 @@
+/** Fixed locations of setsid, in order of preference. */
+const SETSID_PATHS = ["/usr/bin/setsid", "/bin/setsid"];
+
 export interface CommandResult {
   exitCode: number;
   stdout: string;
@@ -50,16 +53,33 @@ export async function runCommand(
     : undefined;
   signal.throwIfAborted();
   // Mere and its smoke runner are local tools, invoked with direct argv.
-  // swamp-quality-ignore deno-command
-  const child = new Deno.Command(grouped ? "/usr/bin/setsid" : command, {
-    args: grouped ? ["--", command, ...args] : args,
-    cwd: options.cwd,
-    env: options.env,
-    clearEnv: options.clearEnv,
-    stdin: "null",
-    stdout: "piped",
-    stderr: "piped",
-  }).spawn();
+  // A grouped command runs under setsid at a fixed absolute path, never one
+  // found through PATH. Mere hosts have setsid (a BusyBox applet) only in /bin.
+  const launchers = grouped ? SETSID_PATHS : [command];
+  let child: Deno.ChildProcess | undefined;
+  for (const [index, launcher] of launchers.entries()) {
+    try {
+      // swamp-quality-ignore deno-command
+      child = new Deno.Command(launcher, {
+        args: grouped ? ["--", command, ...args] : args,
+        cwd: options.cwd,
+        env: options.env,
+        clearEnv: options.clearEnv,
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).spawn();
+      break;
+    } catch (error) {
+      // Only a missing setsid selects the next path; any other failure,
+      // including a missing command when not grouped, is reported.
+      if (
+        !grouped || !(error instanceof Deno.errors.NotFound) ||
+        index === launchers.length - 1
+      ) throw error;
+    }
+  }
+  if (!child) throw new Error("No process launcher was started");
   let abortRequested = false;
   let directChildExited = false;
   const statusPromise = child.status.then((status) => {
