@@ -361,6 +361,7 @@ const fixed = (...ids: string[]): AdvisoryResult => ({
   status: "fixed",
   advisories: ids.map((id) => advisory(id)),
   sources: [],
+  tracked: true,
 });
 
 Deno.test("patchedCves reads CVE IDs from source names and URLs, case-insensitively", () => {
@@ -568,4 +569,127 @@ Deno.test("advisories found in release notes make a bump fixed even when OSV kno
   assertEquals(result.status, "fixed");
   assertEquals(result.advisories.map((a) => a.id), ["CVE-2026-111760"]);
   assertEquals(result.sources.some((s) => s.source === "notes"), true);
+});
+
+Deno.test("productMatches accepts the recipe's own product and its dash-extended names", async () => {
+  const { productMatches } = await import("./advisories.ts");
+  assertEquals(productMatches("openssh", ["openssh-client"]), true);
+  assertEquals(productMatches("gdk-pixbuf", ["gdk-pixbuf"]), true);
+  assertEquals(productMatches("gdk_pixbuf", ["gdk-pixbuf"]), true);
+  assertEquals(productMatches("Git", ["git"]), true);
+  assertEquals(productMatches("libssh2", ["nmap"]), false);
+  assertEquals(productMatches("pcre", ["pcre2"]), false);
+  assertEquals(productMatches("rsync", ["rsync", "something"]), true);
+});
+
+const notesAdvisory = (id: string): Advisory => ({
+  id,
+  aliases: [],
+  source: "notes",
+});
+
+const outcomeFor = (
+  entries: Record<
+    string,
+    {
+      products?: string[];
+      ranges?: {
+        lower?: string;
+        lowerInclusive?: boolean;
+        upper?: string;
+        upperInclusive?: boolean;
+      }[];
+    }
+  >,
+) => ({
+  outcomes: new Map(
+    Object.entries(entries).map(([id, e]) => [id, { known: true, ...e }]),
+  ),
+  skipped: [] as string[],
+  notes: [] as string[],
+});
+
+Deno.test("a notes advisory NVD lists against another product is set aside", async () => {
+  const { reviewNotesAdvisories } = await import("./advisories.ts");
+  const review = reviewNotesAdvisories(
+    [notesAdvisory("CVE-2026-55200"), notesAdvisory("CVE-2026-9001")],
+    outcomeFor({
+      "CVE-2026-55200": { products: ["libssh2"] },
+      "CVE-2026-9001": { products: ["nmap"] },
+    }),
+    { names: ["nmap"], current: "7.95" },
+  );
+  assertEquals(review.advisories.map((a) => a.id), ["CVE-2026-9001"]);
+  assertEquals(review.otherProducts, [{
+    id: "CVE-2026-55200",
+    product: "libssh2",
+  }]);
+});
+
+Deno.test("a notes advisory whose affected range excludes the current version is set aside", async () => {
+  const { reviewNotesAdvisories } = await import("./advisories.ts");
+  const review = reviewNotesAdvisories(
+    [notesAdvisory("CVE-2026-111760"), notesAdvisory("CVE-2026-120001")],
+    outcomeFor({
+      "CVE-2026-111760": {
+        products: ["git"],
+        ranges: [{
+          lower: "2.53.0",
+          lowerInclusive: true,
+          upper: "2.53.1",
+          upperInclusive: false,
+        }],
+      },
+      "CVE-2026-120001": {
+        products: ["git"],
+        ranges: [{
+          lower: "2.54.0",
+          lowerInclusive: true,
+          upper: "2.54.1",
+          upperInclusive: false,
+        }],
+      },
+    }),
+    { names: ["git"], current: "2.54.0" },
+  );
+  assertEquals(review.notAffected, ["CVE-2026-111760"]);
+  assertEquals(review.advisories.map((a) => a.id), ["CVE-2026-120001"]);
+});
+
+Deno.test("an advisory is kept when NVD cannot settle it", async () => {
+  const { reviewNotesAdvisories } = await import("./advisories.ts");
+  const review = reviewNotesAdvisories(
+    [
+      notesAdvisory("CVE-2026-8001"),
+      notesAdvisory("CVE-2026-8002"),
+      notesAdvisory("GHSA-aaaa-bbbb-cccc"),
+      { ...advisory("CVE-2026-8003"), source: "osv" as const },
+    ],
+    {
+      outcomes: new Map([
+        ["CVE-2026-8001", { known: false }],
+        ["CVE-2026-8002", { known: true }],
+        ["CVE-2026-8003", { known: true, products: ["unrelated"] }],
+      ]),
+      skipped: [],
+      notes: [],
+    },
+    { names: ["thing"], current: "1.0" },
+  );
+  assertEquals(review.advisories.length, 4);
+  assertEquals(review.otherProducts, []);
+  assertEquals(review.notAffected, []);
+});
+
+Deno.test("idsToEnrich looks up the advisories that need review before the others", async () => {
+  const { idsToEnrich } = await import("./advisories.ts");
+  const ids = idsToEnrich([
+    fixed("CVE-2026-1001", "CVE-2026-1002"),
+    {
+      status: "fixed",
+      advisories: [notesAdvisory("CVE-2026-2001")],
+      sources: [],
+    },
+  ]);
+  assertEquals(ids, ["CVE-2026-2001", "CVE-2026-1001", "CVE-2026-1002"]);
 });

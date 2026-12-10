@@ -1,6 +1,6 @@
 import { assertEquals, assertRejects } from "./lib/assert_test.ts";
 import { join } from "node:path";
-import { downloadArtifact, model } from "./source.ts";
+import { currentRecipeRecords, downloadArtifact, model } from "./source.ts";
 
 Deno.test("source hashes streamed bytes and stores the exact artifact", async () => {
   const dir = await Deno.makeTempDir();
@@ -387,13 +387,18 @@ function notesScan(opts: {
   fetcher: typeof fetch;
   repoDir?: string;
   args?: Record<string, unknown>;
+  versions?: [string, string];
+  /** Further recipe records, and the commit of the latest scan, to test which recipes are current. */
+  extraRecipes?: Record<string, unknown>[];
+  scanCommit?: string;
 }) {
+  const [currentVersion, latestVersion] = opts.versions ?? ["1.0.0", "1.0.1"];
   const upstream = {
     attributes: {
       name: opts.name,
-      currentVersion: "1.0.0",
-      latestVersion: "1.0.1",
-      latestInSeries: "1.0.1",
+      currentVersion,
+      latestVersion,
+      latestInSeries: latestVersion,
       isNewer: true,
       provider: "github",
       candidateUrl: "",
@@ -405,7 +410,8 @@ function notesScan(opts: {
   const recipe = {
     attributes: {
       name: opts.name,
-      version: "1.0.0",
+      version: currentVersion,
+      ...(opts.scanCommit ? { commit: opts.scanCommit } : {}),
       url: "https://example.org/",
       depends: [],
       packages: [{ name: opts.name }],
@@ -422,8 +428,19 @@ function notesScan(opts: {
     repoDir: opts.repoDir,
     globalArgs: { githubToken: "t", anityaBaseUrl: "https://example.org" },
     fetcher: opts.fetcher,
-    readModelData: (binding: string) =>
-      Promise.resolve(binding === "recipes" ? [recipe] : [upstream]),
+    readModelData: (binding: string, spec?: string) =>
+      Promise.resolve(
+        binding !== "recipes"
+          ? [upstream]
+          : spec === "scan"
+          ? (opts.scanCommit
+            ? [{ attributes: { commit: opts.scanCommit } }]
+            : [])
+          : [
+            recipe,
+            ...(opts.extraRecipes ?? []).map((attributes) => ({ attributes })),
+          ],
+      ),
     writeResource: (
       _s: string,
       name: string,
@@ -668,4 +685,296 @@ Deno.test("scanAdvisories makes no NVD request when enrichment is off", async ()
     (written["advisory-libbar"].advisories as { cvss?: number }[])[0].cvss,
     undefined,
   );
+});
+
+const nvdFor = (product: string, ranges: unknown[] = []) =>
+  Response.json({
+    vulnerabilities: [{
+      cve: {
+        id: "CVE-2026-9100",
+        published: "2026-11-16T21:17:18.907",
+        metrics: {
+          cvssMetricV31: [{
+            type: "Primary",
+            cvssData: { version: "3.1", baseScore: 8.1, baseSeverity: "HIGH" },
+          }],
+        },
+        affected: [{
+          affectedData: [{ vendor: product, product, versions: ranges }],
+        }],
+      },
+    }],
+  });
+
+function services(
+  releases: unknown[],
+  cve: () => Response,
+  seen: string[] = [],
+  tracked = true,
+): typeof fetch {
+  return (input, init) => {
+    const url = String(input);
+    seen.push(url);
+    if (url.includes("/v1/query")) {
+      // OSV knows the package (a query without a version finds something) but
+      // lists nothing as affecting a particular version.
+      const known = tracked && !JSON.parse(String(init?.body)).version;
+      return Promise.resolve(
+        Response.json(known ? { vulns: [{ id: "ALPINE-CVE-2020-1" }] } : {}),
+      );
+    }
+    if (url.includes("/releases?")) {
+      return Promise.resolve(Response.json(releases));
+    }
+    if (url.includes("/security-advisories")) {
+      return Promise.resolve(Response.json([]));
+    }
+    if (url.includes("cisa.gov")) {
+      return Promise.resolve(Response.json({ vulnerabilities: [] }));
+    }
+    if (url.includes("nvd.nist.gov")) return Promise.resolve(cve());
+    return Promise.reject(new Error(`unexpected request ${url}`));
+  };
+}
+
+const GITHUB_SOURCE =
+  "https://github.com/o/%NAME%/releases/download/v${recipe.version}/x-${recipe.version}.tar.gz";
+
+Deno.test("a CVE the notes of the current release already announced is not new in the next one", async () => {
+  const fetcher = services([
+    {
+      tag_name: "v2.54.1",
+      body:
+        "This release merges up the fixes in v2.53.1 to address CVE-2026-9100.",
+    },
+    { tag_name: "v2.53.1", body: "Security: fixes CVE-2026-9100." },
+  ], () => nvdFor("gitlike"));
+  const { run, written } = notesScan({
+    name: "gitlike",
+    sourceUrl: GITHUB_SOURCE.replace("%NAME%", "gitlike"),
+    fetcher,
+    versions: ["2.53.1", "2.54.1"],
+  });
+  await run();
+  const record = written["advisory-gitlike"] as {
+    status: string;
+    advisories: unknown[];
+  };
+  assertEquals(record.advisories, []);
+  assertEquals(record.status, "none-known");
+});
+
+Deno.test("a CVE NVD says the current version is outside the affected range of is set aside", async () => {
+  const fetcher = services(
+    [{ tag_name: "v2.54.1", body: "Security: fixes CVE-2026-9100." }],
+    () =>
+      nvdFor("gitlike", [{
+        version: ">= 2.53.0, < 2.53.1",
+        status: "affected",
+      }]),
+  );
+  const { run, written } = notesScan({
+    name: "gitlike",
+    sourceUrl: GITHUB_SOURCE.replace("%NAME%", "gitlike"),
+    fetcher,
+    versions: ["2.53.1", "2.54.1"],
+  });
+  await run();
+  const record = written["advisory-gitlike"] as {
+    status: string;
+    advisories: unknown[];
+    notAffected: string[];
+  };
+  assertEquals(record.notAffected, ["CVE-2026-9100"]);
+  assertEquals(record.advisories, []);
+  assertEquals(record.status, "none-known");
+});
+
+Deno.test("a bundled library's CVE named in a project's notes is set aside under the other product", async () => {
+  const fetcher = services(
+    [{
+      tag_name: "v1.0.1",
+      body: "Patched our included libssh2 with fixes for CVE-2026-9100.",
+    }],
+    () => nvdFor("libssh2", [{ version: "1.11.1", status: "affected" }]),
+  );
+  const { run, written } = notesScan({
+    name: "nmap",
+    sourceUrl: GITHUB_SOURCE.replace("%NAME%", "nmap"),
+    fetcher,
+  });
+  await run();
+  const record = written["advisory-nmap"] as {
+    status: string;
+    advisories: unknown[];
+    otherProducts: { id: string; product: string }[];
+  };
+  assertEquals(record.otherProducts, [{
+    id: "CVE-2026-9100",
+    product: "libssh2",
+  }]);
+  assertEquals(record.advisories, []);
+  assertEquals(record.status, "none-known");
+});
+
+Deno.test("an advisory that applies to the current version and product stays listed", async () => {
+  const fetcher = services(
+    [{ tag_name: "v1.0.1", body: "Security: fixes CVE-2026-9100." }],
+    () => nvdFor("libfoo", [{ version: "< 1.0.1", status: "affected" }]),
+  );
+  const { run, written } = notesScan({
+    name: "libfoo",
+    sourceUrl: GITHUB_SOURCE.replace("%NAME%", "libfoo"),
+    fetcher,
+  });
+  await run();
+  const record = written["advisory-libfoo"] as {
+    status: string;
+    advisories: { id: string }[];
+    notAffected: string[];
+    otherProducts: unknown[];
+  };
+  assertEquals(record.status, "fixed");
+  assertEquals(record.advisories.map((a) => a.id), ["CVE-2026-9100"]);
+  assertEquals(record.notAffected, []);
+  assertEquals(record.otherProducts, []);
+});
+
+Deno.test("an http source is fetched over https for its release notes", async () => {
+  const archive = await tarball({
+    "NEWS": "Version 1.0.1\n\nFixes CVE-2026-9200.\n\nVersion 1.0.0\n\nold\n",
+  }, "plain-1.0.1");
+  const seen: string[] = [];
+  const fetcher: typeof fetch = (input) => {
+    const url = String(input);
+    seen.push(url);
+    if (url.includes("/v1/query")) return Promise.resolve(Response.json({}));
+    if (url === "https://example.org/dist/plain-1.0.1.tar.gz") {
+      return Promise.resolve(new Response(archive));
+    }
+    return Promise.reject(new Error(`unexpected request ${url}`));
+  };
+  const repoDir = await Deno.makeTempDir({ prefix: "scan-repo-" });
+  try {
+    const scan = notesScan({
+      name: "plain",
+      sourceUrl: "http://example.org/dist/plain-${recipe.version}.tar.gz",
+      fetcher,
+      repoDir,
+      args: { enrich: false, deepNotes: ["plain"] },
+    });
+    await scan.run();
+    assertEquals(seen.some((u) => u.startsWith("http://")), false);
+    assertEquals(
+      seen.includes("https://example.org/dist/plain-1.0.1.tar.gz"),
+      true,
+    );
+    const record = scan.written["advisory-plain"] as {
+      advisories: { id: string }[];
+    };
+    assertEquals(record.advisories.map((a) => a.id), ["CVE-2026-9200"]);
+  } finally {
+    await Deno.remove(repoDir, { recursive: true });
+  }
+});
+
+Deno.test("a tarball URL that 404s at the target version is noted with the likely reason", async () => {
+  const fetcher: typeof fetch = (input) =>
+    String(input).includes("/v1/query")
+      ? Promise.resolve(Response.json({}))
+      : Promise.resolve(new Response("nope", { status: 404 }));
+  const repoDir = await Deno.makeTempDir({ prefix: "scan-repo-" });
+  try {
+    const scan = notesScan({
+      name: "series",
+      sourceUrl: "https://example.org/2.42/series-${recipe.version}.tar.xz",
+      fetcher,
+      repoDir,
+      args: { enrich: false, deepNotes: ["series"] },
+    });
+    await scan.run();
+    const record = scan.written["advisory-series"] as {
+      sources: { source: string; ok: boolean; note?: string }[];
+    };
+    const note = record.sources.find((s) => s.source === "notes:tarball");
+    assertEquals(note?.ok, false);
+    assertEquals(note?.note?.includes("HTTP 404"), true);
+    assertEquals(note?.note?.includes("series or tag"), true);
+  } finally {
+    await Deno.remove(repoDir, { recursive: true });
+  }
+});
+
+Deno.test("a removed recipe's old record is not scanned", async () => {
+  const fetcher = services([], () => nvdFor("x"));
+  const { run, written } = notesScan({
+    name: "keeper",
+    sourceUrl: GITHUB_SOURCE.replace("%NAME%", "keeper"),
+    fetcher,
+    scanCommit: "newcommit",
+    args: { enrich: false },
+    extraRecipes: [{
+      name: "removed",
+      version: "1.0.0",
+      commit: "oldcommit",
+      url: "https://example.org/",
+      depends: [],
+      packages: [{ name: "removed" }],
+      sources: [],
+    }],
+  });
+  await run();
+  assertEquals(Object.keys(written), ["advisory-keeper"]);
+});
+
+Deno.test("currentRecipeRecords keeps the latest scan's records, and everything when it cannot tell", async () => {
+  const mk = (name: string, commit?: string) => ({
+    attributes: { name, ...(commit ? { commit } : {}) },
+  });
+  const context = (scan: unknown[]) => ({
+    readModelData: (_b: string, spec?: string) =>
+      Promise.resolve(
+        spec === "scan"
+          ? scan
+          : [mk("a", "new"), mk("b", "old"), mk("c", "new")],
+      ) as Promise<{ attributes: Record<string, unknown> }[]>,
+  });
+  const names = async (scan: unknown[]) =>
+    (await currentRecipeRecords(context(scan), "m")).map((r) =>
+      r.attributes.name
+    );
+  assertEquals(await names([{ attributes: { commit: "new" } }]), ["a", "c"]);
+  assertEquals(await names([]), ["a", "b", "c"]);
+  assertEquals(await names([{ attributes: { commit: "unknown" } }]), [
+    "a",
+    "b",
+    "c",
+  ]);
+  assertEquals(await names([{ attributes: {} }]), ["a", "b", "c"]);
+});
+
+Deno.test("when a set-aside leaves nothing and no source tracks the package, the status is no-data", async () => {
+  const fetcher = services(
+    [{
+      tag_name: "v1.0.1",
+      body: "Patched our included libssh2 with fixes for CVE-2026-9100.",
+    }],
+    () => nvdFor("libssh2", [{ version: "1.11.1", status: "affected" }]),
+    [],
+    false,
+  );
+  const { run, written } = notesScan({
+    name: "nmap",
+    sourceUrl: GITHUB_SOURCE.replace("%NAME%", "nmap"),
+    fetcher,
+  });
+  await run();
+  const record = written["advisory-nmap"] as {
+    status: string;
+    tracked: boolean;
+    advisories: unknown[];
+  };
+  assertEquals(record.advisories, []);
+  assertEquals(record.tracked, false);
+  assertEquals(record.status, "no-data");
 });

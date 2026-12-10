@@ -21,7 +21,11 @@ Deno.test("GitHub release bodies in range become per-version notes", async () =>
     ["v", ""],
     { fetcher: () => Promise.resolve(Response.json(releases)), signal },
   );
-  assertEquals(files.map((f) => f.path), ["releases/2.53.1"]);
+  // The release in range, and the current one for what it already announced.
+  assertEquals(files.map((f) => f.path), [
+    "releases/2.53.1",
+    "releases/2.53.0",
+  ]);
   assertEquals(note, "1 release in range");
   assertEquals(idsFromNotes(files, "2.53.0", "2.53.1").ids.map((i) => i.id), [
     "CVE-2026-1004",
@@ -82,10 +86,11 @@ Deno.test("archiveNotes reads in-range notes files and ignores everything else",
       signal,
     );
     assertEquals(files.map((f) => f.path).sort(), [
+      "Documentation/RelNotes/1.0.0.adoc",
       "Documentation/RelNotes/1.1.0.adoc",
       "NEWS",
     ]);
-    assertEquals(note, "read 2 notes files");
+    assertEquals(note, "read 3 notes files");
     assertEquals(idsFromNotes(files, "1.0.0", "1.1.0").ids.map((i) => i.id), [
       "CVE-2026-2001",
       "CVE-2026-2002",

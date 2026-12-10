@@ -195,10 +195,35 @@ Notes are scoped to the versions after the current one up to the target. A
 cumulative file is split at its version headings; a file whose headings cannot
 be recognized is skipped and reported, not guessed. An ID counts when it leads
 a list entry or sits in a paragraph that announces a fix, so "In response to
-CVE-2019-1348, ..." does not make that CVE a fix in this release. An ID that
-also appears in an older section is dropped. IDs found this way have `source`
-`notes` and `fixedIn` set to the version of the notes. The match is by wording,
-so a release that names a fix without a CVE or GHSA ID is not found.
+CVE-2019-1348, ..." does not make that CVE a fix in this release. A later
+release's notes often repeat an earlier fix ("merges up the fix that appears in
+v2.53.1 to address CVE-..."), so the notes at and below the current version are
+read too, the newest few per-version files and GitHub releases, and an ID they
+announce is dropped as already fixed. IDs found this way have `source` `notes`
+and `fixedIn` set to the version of the notes. The match is by wording, so a
+release that names a fix without a CVE or GHSA ID is not found.
+
+An ID that only the notes name is checked against NVD once it is looked up. NVD
+lists each CVE against a product and the version ranges it affects, so:
+
+- `otherProducts` lists IDs NVD files under another product, which is how a
+  project that bundles a library names the library's CVEs (nmap's changelog
+  names six libssh2 CVEs, which matter for the `libssh2` recipe, not nmap).
+- `notAffected` lists IDs whose affected ranges, as NVD gives them, do not
+  include the current version.
+
+Both are left out of `advisories`. Only IDs found in notes alone are checked this
+way. An ID from OSV or GitHub is already tied to a package and version, and one
+NVD has no usable data on stays listed. `tracked` records whether OSV knows the
+package at all, which is what makes an empty result `none-known` and not
+`no-data`.
+
+Other matters of scope: a recipe removed from the tree keeps its last record, so
+records scanned at an earlier commit than the latest scan are ignored. A source
+URL that is `http://` is fetched as `https://` for its notes, and fails with a
+note if the host has none. A URL with a series or tag in its path, such as
+`/2.42/` or `R_2_7_5`, often does not exist at the target version, and the note
+says so.
 
 Every CVE ID is then looked up in NVD for its CVSS score, severity and
 publication date, and in CISA's catalog for `knownExploited`. NVD allows five

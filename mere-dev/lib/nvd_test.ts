@@ -1,5 +1,11 @@
 import { assertEquals, assertRejects } from "./assert_test.ts";
-import { enrichIds, fetchKev, type NvdProviders, parseNvd } from "./nvd.ts";
+import {
+  affectsVersion,
+  enrichIds,
+  fetchKev,
+  type NvdProviders,
+  parseNvd,
+} from "./nvd.ts";
 
 const entry = (
   version: string,
@@ -196,4 +202,149 @@ Deno.test("duplicate IDs are looked up once, case-insensitively", async () => {
   const { p, urls } = providers(route);
   await enrichIds(["cve-2026-0001", "CVE-2026-0001"], p, 5);
   assertEquals(urls.filter((u) => u.includes("nvd.nist.gov")).length, 1);
+});
+
+// Shapes taken from real NVD responses.
+const gitRecord = {
+  vulnerabilities: [{
+    cve: {
+      id: "CVE-2026-111760",
+      affected: [{
+        source: "security-advisories@github.com",
+        affectedData: [{
+          vendor: "git",
+          product: "git",
+          versions: [
+            { version: "< 2.50.2", status: "affected" },
+            { version: ">= 2.51.0, < 2.51.3", status: "affected" },
+            { version: ">= 2.53.0, < 2.53.1", status: "affected" },
+          ],
+        }],
+      }],
+    },
+  }],
+};
+
+const libssh2Record = {
+  vulnerabilities: [{
+    cve: {
+      id: "CVE-2026-55200",
+      affected: [{
+        affectedData: [{
+          vendor: "libssh2",
+          product: "libssh2",
+          defaultStatus: "unaffected",
+          versions: [
+            { version: "1.11.1", versionType: "semver", status: "affected" },
+            {
+              version: "1c3f1b7da588f2652260285529ec3c1f1125eb4e",
+              lessThan: "97acf3dfda80c91c3a8c9f2372546301d4a1a7a8",
+              versionType: "git",
+              status: "affected",
+            },
+          ],
+        }],
+      }],
+    },
+  }],
+};
+
+const rsyncRecord = {
+  vulnerabilities: [{
+    cve: {
+      id: "CVE-2026-43618",
+      configurations: [{
+        nodes: [{
+          cpeMatch: [{
+            vulnerable: true,
+            criteria: "cpe:2.3:a:samba:rsync:*:*:*:*:*:*:*:*",
+            versionEndExcluding: "3.4.3",
+          }],
+        }],
+      }],
+    },
+  }],
+};
+
+Deno.test("parseNvd reads the product and the affected ranges from the CNA data", () => {
+  const git = parseNvd(gitRecord);
+  assertEquals(git.products, ["git"]);
+  assertEquals(git.ranges, [
+    { upper: "2.50.2", upperInclusive: false },
+    {
+      lower: "2.51.0",
+      lowerInclusive: true,
+      upper: "2.51.3",
+      upperInclusive: false,
+    },
+    {
+      lower: "2.53.0",
+      lowerInclusive: true,
+      upper: "2.53.1",
+      upperInclusive: false,
+    },
+  ]);
+});
+
+Deno.test("parseNvd ignores git commit ranges and keeps an exact version", () => {
+  const record = parseNvd(libssh2Record);
+  assertEquals(record.products, ["libssh2"]);
+  assertEquals(record.ranges, [
+    {
+      lower: "1.11.1",
+      lowerInclusive: true,
+      upper: "1.11.1",
+      upperInclusive: true,
+    },
+  ]);
+});
+
+Deno.test("parseNvd reads the product and range from a CPE configuration", () => {
+  const record = parseNvd(rsyncRecord);
+  assertEquals(record.products, ["rsync"]);
+  assertEquals(record.ranges, [{ upper: "3.4.3", upperInclusive: false }]);
+});
+
+Deno.test("parseNvd leaves out ranges it cannot express", () => {
+  const record = parseNvd({
+    vulnerabilities: [{
+      cve: {
+        affected: [{
+          affectedData: [{
+            product: "thing",
+            versions: [
+              { version: "unspecified", status: "affected" },
+              { version: "all versions", status: "affected" },
+              { version: "1.0", lessThan: "unspecified", status: "affected" },
+              { version: "1.0", status: "unaffected" },
+            ],
+          }],
+        }],
+      },
+    }],
+  });
+  assertEquals(record.products, ["thing"]);
+  assertEquals(record.ranges, undefined);
+});
+
+Deno.test("affectsVersion answers from the ranges and says when it cannot", () => {
+  const ranges = parseNvd(gitRecord).ranges;
+  assertEquals(affectsVersion(ranges, "2.53.0"), true);
+  assertEquals(affectsVersion(ranges, "2.50.1"), true);
+  assertEquals(affectsVersion(ranges, "2.53.1"), false);
+  assertEquals(affectsVersion(ranges, "2.54.0"), false);
+  assertEquals(affectsVersion(undefined, "2.53.1"), undefined);
+  assertEquals(affectsVersion([], "2.53.1"), undefined);
+  assertEquals(
+    affectsVersion([{ upper: "3.4.3", upperInclusive: false }], "3.4.1"),
+    true,
+  );
+  assertEquals(
+    affectsVersion([{ upper: "3.4.3", upperInclusive: false }], "3.4.3"),
+    false,
+  );
+  assertEquals(
+    affectsVersion([{ lower: "1.0", lowerInclusive: false }], "1.0"),
+    false,
+  );
 });

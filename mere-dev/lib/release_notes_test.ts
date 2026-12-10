@@ -208,6 +208,8 @@ Deno.test("notesMembers picks the notes in range and nothing outside the project
   assertEquals(notesMembers(members, "2.53.0", "2.53.1"), [
     "git-2.53.1/NEWS",
     "git-2.53.1/Documentation/RelNotes/2.53.1.adoc",
+    // Not in range, but at the current version: what was already announced.
+    "git-2.53.1/Documentation/RelNotes/2.53.0.adoc",
   ]);
 });
 
@@ -304,4 +306,78 @@ Deno.test("notes in bundled third-party directories are not read", () => {
     ),
     ["rsync-3.4.4/NEWS.md", "rsync-3.4.4/doc/NEWS", "rsync-3.4.4/docs/CHANGES"],
   );
+});
+
+Deno.test("notesMembers also reads the newest few notes at or below the current version", () => {
+  const members = ["p-2.0/NEWS"];
+  for (let minor = 0; minor <= 12; minor++) {
+    members.push(`p-2.0/Documentation/RelNotes/1.${minor}.0.adoc`);
+  }
+  members.push("p-2.0/Documentation/RelNotes/2.0.0.adoc");
+  const chosen = notesMembers(members, "1.12.0", "2.0.0");
+  assertEquals(chosen.slice(0, 2), [
+    "p-2.0/NEWS",
+    "p-2.0/Documentation/RelNotes/2.0.0.adoc",
+  ]);
+  assertEquals(
+    chosen.slice(2).map((m) => m.split("/").pop()),
+    [
+      "1.12.0.adoc",
+      "1.11.0.adoc",
+      "1.10.0.adoc",
+      "1.9.0.adoc",
+      "1.8.0.adoc",
+      "1.7.0.adoc",
+    ],
+  );
+});
+
+// The case that produced a false positive: git 2.54.1's notes repeat the CVEs
+// that 2.53.1 already fixed.
+const GIT_2_54_1 = `Git v2.54.1 Release Notes
+=========================
+
+This release merges up the fixes that appear in v2.50.2, v2.51.3, v2.52.1 and
+v2.53.1 to address CVE-2026-111760, CVE-2026-113408 and CVE-2026-114466; see the
+release notes for these versions for details.
+
+ * CVE-2026-120001:
+
+   A new problem fixed in this release only.
+`;
+
+Deno.test("CVEs that the notes for the current version announced are not new in a later release", () => {
+  const result = idsFromNotes(
+    [
+      { path: "Documentation/RelNotes/2.54.1.adoc", text: GIT_2_54_1 },
+      { path: "Documentation/RelNotes/2.53.1.adoc", text: GIT_2_53_1 },
+    ],
+    "2.53.1",
+    "2.54.1",
+  );
+  assertEquals(result.ids.map((i) => i.id), ["CVE-2026-120001"]);
+});
+
+Deno.test("without the older notes the repeat looks new, which is why they are read", () => {
+  const result = idsFromNotes(
+    [{ path: "Documentation/RelNotes/2.54.1.adoc", text: GIT_2_54_1 }],
+    "2.53.1",
+    "2.54.1",
+  );
+  assertEquals(result.ids.length, 4);
+});
+
+Deno.test("a GitHub release at the current version also marks its CVEs as already fixed", () => {
+  const result = idsFromNotes(
+    [
+      {
+        path: "releases/2.1.0",
+        text: "Security: fixes CVE-2026-3001 and CVE-2026-3002.",
+      },
+      { path: "releases/2.0.0", text: "Security: fixes CVE-2026-3001." },
+    ],
+    "2.0.0",
+    "2.1.0",
+  );
+  assertEquals(result.ids.map((i) => i.id), ["CVE-2026-3002"]);
 });

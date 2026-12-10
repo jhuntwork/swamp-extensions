@@ -1,4 +1,4 @@
-import type { Enrichment } from "./nvd.ts";
+import { affectsVersion, type Enrichment } from "./nvd.ts";
 import { compareVersions } from "./versions.ts";
 
 /** One security advisory that applies to the current version of a recipe. */
@@ -29,6 +29,15 @@ export interface AdvisoryResult {
   status: "fixed" | "none-known" | "no-data";
   advisories: Advisory[];
   sources: SourceNote[];
+  /** Whether a source knows the package at all, so an empty list can mean none-known. */
+  tracked?: boolean;
+}
+
+/** The status when nothing is left to fix: none-known if a source tracks the package. */
+export function statusWithoutAdvisories(
+  result: AdvisoryResult,
+): AdvisoryResult["status"] {
+  return result.tracked ? "none-known" : "no-data";
 }
 
 export interface AdvisoryProviders {
@@ -361,7 +370,7 @@ export async function advisoriesForBump(
     : osv.tracked
     ? "none-known"
     : "no-data";
-  return { status, advisories, sources };
+  return { status, advisories, sources, tracked: osv.tracked };
 }
 
 /** What the scan reads from one recipe record. */
@@ -415,7 +424,7 @@ export function applyRecipeContext(
     return false;
   });
   const status = advisories.length === 0 && result.status === "fixed"
-    ? "none-known"
+    ? statusWithoutAdvisories(result)
     : result.status;
   const embedded = recipe !== undefined && recipe.packages.length > 0 &&
     recipe.packages.every((pkg) => pkg.name.endsWith("-dev"));
@@ -430,6 +439,7 @@ export function applyRecipeContext(
     status,
     advisories,
     sources: result.sources,
+    tracked: result.tracked,
     alreadyPatched: alreadyPatched.sort(),
     embedded,
     dependents,
@@ -449,15 +459,21 @@ export function cveOf(advisory: Advisory): string | undefined {
  * advisories cannot use up the lookup limit before the others get any.
  */
 export function idsToEnrich(results: AdvisoryResult[]): string[] {
-  const queues = results.map((result) =>
+  const needing = (result: AdvisoryResult) =>
     result.advisories.filter((a) =>
       a.severity === undefined || a.cvss === undefined
-    )
-      .flatMap((a) => cveOf(a) ?? [])
-  );
+    );
+  // Advisories found only in release notes come first: NVD's product and
+  // version data is what decides whether they apply.
+  const queue = (result: AdvisoryResult, notesOnly: boolean) =>
+    needing(result).filter((a) => (a.source === "notes") === notesOnly)
+      .flatMap((a) => cveOf(a) ?? []);
   const out: string[] = [];
-  for (let i = 0; queues.some((q) => i < q.length); i++) {
-    for (const queue of queues) if (i < queue.length) out.push(queue[i]);
+  for (const notesOnly of [true, false]) {
+    const queues = results.map((result) => queue(result, notesOnly));
+    for (let i = 0; queues.some((q) => i < q.length); i++) {
+      for (const q of queues) if (i < q.length) out.push(q[i]);
+    }
   }
   return [...new Set(out)];
 }
@@ -479,4 +495,64 @@ export function applyEnrichment(
     if (outcome?.published) advisory.published ??= outcome.published;
     if (enrichment.kev) advisory.knownExploited = enrichment.kev.has(cve);
   }
+}
+
+/** Whether NVD's product name is this recipe: equal, or one extends the other with a dash. */
+export function productMatches(product: string, names: string[]): boolean {
+  const flat = (text: string) => text.toLowerCase().replace(/[-_.]/g, "");
+  return names.some((name) => {
+    const n = name.toLowerCase();
+    const p = product.toLowerCase();
+    return n === p || flat(n) === flat(p) || n.startsWith(p + "-") ||
+      p.startsWith(n + "-");
+  });
+}
+
+export interface NotesReview {
+  advisories: Advisory[];
+  /** Named in the notes, but NVD says the current version is not affected. */
+  notAffected: string[];
+  /** Named in the notes, but NVD lists them against another product. */
+  otherProducts: { id: string; product: string }[];
+}
+
+/**
+ * Drop advisories that came only from release notes when NVD shows they do
+ * not apply: they concern another product, such as a library the project
+ * bundles, or the current version is outside the affected ranges. Advisories
+ * from OSV and GitHub are untouched, since those are keyed by package and
+ * version already, and an advisory NVD has no usable data on stays listed.
+ */
+export function reviewNotesAdvisories(
+  advisories: Advisory[],
+  enrichment: Enrichment,
+  recipe: { names: string[]; current: string },
+): NotesReview {
+  const kept: Advisory[] = [];
+  const notAffected: string[] = [];
+  const otherProducts: { id: string; product: string }[] = [];
+  for (const advisory of advisories) {
+    const cve = cveOf(advisory);
+    const outcome = cve ? enrichment.outcomes.get(cve) : undefined;
+    if (advisory.source !== "notes" || !outcome?.known) {
+      kept.push(advisory);
+      continue;
+    }
+    const products = outcome.products ?? [];
+    if (
+      products.length > 0 &&
+      !products.some((product) => productMatches(product, recipe.names))
+    ) {
+      otherProducts.push({ id: advisory.id, product: products[0] });
+    } else if (affectsVersion(outcome.ranges, recipe.current) === false) {
+      notAffected.push(advisory.id);
+    } else {
+      kept.push(advisory);
+    }
+  }
+  return {
+    advisories: kept,
+    notAffected: notAffected.sort(),
+    otherProducts: otherProducts.sort((a, b) => a.id.localeCompare(b.id)),
+  };
 }
