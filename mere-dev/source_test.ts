@@ -370,6 +370,7 @@ async function tarball(
       await Deno.writeTextFile(full, text);
     }
     const out = join(dir, "out.tar.gz");
+    // swamp-quality-ignore deno-command: test fixture archive, fixed argv
     const result = await new Deno.Command("tar", {
       args: ["-czf", out, "-C", join(dir, "src"), top],
     }).output();
