@@ -1,3 +1,5 @@
+import { compareVersions } from "./versions.ts";
+
 /** NVD severity and the CISA known-exploited flag for CVE IDs. */
 
 const NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0";
@@ -25,11 +27,23 @@ export interface NvdScore {
   version: string;
 }
 
+/** A span of affected versions; a missing bound is open. */
+export interface AffectedRange {
+  lower?: string;
+  lowerInclusive?: boolean;
+  upper?: string;
+  upperInclusive?: boolean;
+}
+
 export interface NvdOutcome {
   /** Whether NVD has a record for the ID. */
   known: boolean;
   published?: string;
   score?: NvdScore;
+  /** Lowercase product names NVD lists the CVE against. */
+  products?: string[];
+  /** Version ranges NVD lists as affected, when it gives any it can express. */
+  ranges?: AffectedRange[];
 }
 
 const METRIC_ORDER = [
@@ -49,6 +63,9 @@ export function parseNvd(json: unknown): NvdOutcome {
     known: true,
     ...(typeof cve.published === "string" ? { published: cve.published } : {}),
   };
+  const { products, ranges } = affectedBy(cve);
+  if (products.length) outcome.products = products;
+  if (ranges.length) outcome.ranges = ranges;
   const metrics = (cve.metrics ?? {}) as Record<
     string,
     {
@@ -207,4 +224,153 @@ export async function enrichIds(
     );
   }
   return result;
+}
+
+/** A version number, not a commit hash or a word such as "unspecified". */
+const VERSION = /^\d+(?:[._-]?[0-9A-Za-z]+)*$/;
+const isVersion = (text: string | undefined): text is string =>
+  text !== undefined && /^\d/.test(text) && VERSION.test(text) &&
+  !/^[0-9a-f]{12,}$/i.test(text);
+
+/** Ranges from an NVD or CNA version string such as ">= 2.51.0, < 2.51.3" or "1.11.1". */
+function rangeFromText(text: string): AffectedRange | undefined {
+  const range: AffectedRange = {};
+  let clauses = 0;
+  for (const clause of text.split(",")) {
+    const match = /^\s*(<=|>=|<|>|=)?\s*([^\s]+)\s*$/.exec(clause);
+    if (!match || !isVersion(match[2])) return undefined;
+    clauses++;
+    const [, operator, version] = match;
+    if (operator === "<" || operator === "<=") {
+      range.upper = version;
+      range.upperInclusive = operator === "<=";
+    } else if (operator === ">" || operator === ">=") {
+      range.lower = version;
+      range.lowerInclusive = operator === ">=";
+    } else {
+      range.lower = version;
+      range.lowerInclusive = true;
+      range.upper = version;
+      range.upperInclusive = true;
+    }
+  }
+  return clauses > 0 ? range : undefined;
+}
+
+/** The products and affected version ranges in an NVD CVE record. */
+function affectedBy(
+  cve: Record<string, unknown>,
+): { products: string[]; ranges: AffectedRange[] } {
+  const products = new Set<string>();
+  const ranges: AffectedRange[] = [];
+  for (const entry of (cve.affected ?? []) as { affectedData?: unknown[] }[]) {
+    for (
+      const data of (entry.affectedData ?? []) as {
+        product?: string;
+        versions?: {
+          version?: string;
+          lessThan?: string;
+          lessThanOrEqual?: string;
+          status?: string;
+          versionType?: string;
+        }[];
+      }[]
+    ) {
+      if (typeof data.product === "string") {
+        products.add(data.product.toLowerCase());
+      }
+      for (const v of data.versions ?? []) {
+        if (v.status !== "affected" || v.versionType === "git") continue;
+        const upper = v.lessThan ?? v.lessThanOrEqual;
+        if (upper !== undefined) {
+          if (!isVersion(upper)) continue;
+          ranges.push({
+            ...(isVersion(v.version)
+              ? { lower: v.version, lowerInclusive: true }
+              : {}),
+            upper,
+            upperInclusive: v.lessThanOrEqual !== undefined,
+          });
+        } else if (v.version !== undefined) {
+          const range = rangeFromText(v.version);
+          if (range) ranges.push(range);
+        }
+      }
+    }
+  }
+  const configurations = (cve.configurations ?? []) as {
+    nodes?: {
+      cpeMatch?: {
+        criteria?: string;
+        vulnerable?: boolean;
+        versionStartIncluding?: string;
+        versionStartExcluding?: string;
+        versionEndIncluding?: string;
+        versionEndExcluding?: string;
+      }[];
+    }[];
+  }[];
+  for (const configuration of configurations) {
+    for (const node of configuration.nodes ?? []) {
+      for (const match of node.cpeMatch ?? []) {
+        const parts = match.criteria?.split(":") ?? [];
+        if (parts[2] === "a" && parts[4]) products.add(parts[4].toLowerCase());
+        if (match.vulnerable === false) continue;
+        const range: AffectedRange = {};
+        if (match.versionStartIncluding) {
+          range.lower = match.versionStartIncluding;
+          range.lowerInclusive = true;
+        } else if (match.versionStartExcluding) {
+          range.lower = match.versionStartExcluding;
+          range.lowerInclusive = false;
+        }
+        if (match.versionEndIncluding) {
+          range.upper = match.versionEndIncluding;
+          range.upperInclusive = true;
+        } else if (match.versionEndExcluding) {
+          range.upper = match.versionEndExcluding;
+          range.upperInclusive = false;
+        }
+        const exact = parts[5];
+        if (
+          range.lower === undefined && range.upper === undefined &&
+          isVersion(exact)
+        ) {
+          range.lower = exact;
+          range.lowerInclusive = true;
+          range.upper = exact;
+          range.upperInclusive = true;
+        }
+        if (range.lower !== undefined || range.upper !== undefined) {
+          if (
+            (range.lower === undefined || isVersion(range.lower)) &&
+            (range.upper === undefined || isVersion(range.upper))
+          ) ranges.push(range);
+        }
+      }
+    }
+  }
+  return { products: [...products], ranges };
+}
+
+/**
+ * Whether `version` is inside any of the ranges: true or false, or undefined
+ * when there are no ranges to judge by.
+ */
+export function affectsVersion(
+  ranges: AffectedRange[] | undefined,
+  version: string,
+): boolean | undefined {
+  if (!ranges || ranges.length === 0) return undefined;
+  return ranges.some((range) => {
+    if (range.lower !== undefined) {
+      const c = compareVersions(version, range.lower);
+      if (c < 0 || (c === 0 && !range.lowerInclusive)) return false;
+    }
+    if (range.upper !== undefined) {
+      const c = compareVersions(version, range.upper);
+      if (c > 0 || (c === 0 && !range.upperInclusive)) return false;
+    }
+    return true;
+  });
 }

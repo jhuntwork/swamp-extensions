@@ -18,7 +18,9 @@ import {
   applyRecipeContext,
   idsToEnrich,
   type RecipeContext,
+  reviewNotesAdvisories,
   type SourceNote,
+  statusWithoutAdvisories,
 } from "./lib/advisories.ts";
 import { enrichIds } from "./lib/nvd.ts";
 import { archiveNotes, githubReleaseNotes } from "./lib/notes_sources.ts";
@@ -312,6 +314,10 @@ const AdvisorySchema = z.object({
     knownExploited: z.boolean().optional(),
     published: z.string().optional(),
   })),
+  tracked: z.boolean().default(false).describe(
+    "Whether OSV knows the package at all. It is what separates none-known " +
+      "from no-data when nothing is left to fix.",
+  ),
   alreadyPatched: z.array(z.string()).default([]).describe(
     "Advisories the bump fixes that the recipe already patches, found by CVE " +
       "ID in its source file names. They are not counted in advisories.",
@@ -324,6 +330,16 @@ const AdvisorySchema = z.object({
   dependents: z.array(z.string()).default([]).describe(
     "For an embedded recipe, the recipes that depend on its packages.",
   ),
+  notAffected: z.array(z.string()).default([]).describe(
+    "IDs the release notes name as fixed, which NVD says do not affect the " +
+      "current version. They are not counted in advisories.",
+  ),
+  otherProducts: z.array(z.object({ id: z.string(), product: z.string() }))
+    .default([]).describe(
+      "IDs the release notes name, which NVD lists against another product, " +
+        "such as a library the project bundles. They are not counted in " +
+        "advisories; the product's own recipe is where they matter.",
+    ),
   sources: z.array(z.object({
     source: z.string(),
     ok: z.boolean(),
@@ -391,6 +407,25 @@ type UpstreamContext = {
   ) => Promise<{ attributes: Record<string, unknown> }[]>;
   fetcher?: typeof fetch;
 };
+
+/**
+ * The recipe records of the latest scan. A recipe that was removed keeps its
+ * last record, so records scanned at an earlier commit than the latest scan
+ * summary's are left out. With no usable summary every record is kept.
+ */
+export async function currentRecipeRecords(
+  context: Pick<UpstreamContext, "readModelData">,
+  binding: string,
+): Promise<{ attributes: Record<string, unknown> }[]> {
+  const records = await context.readModelData(binding, "recipe");
+  const scans = await context.readModelData(binding, "scan");
+  const commit = scans.map((scan) => scan.attributes.commit).find((c) =>
+    typeof c === "string" && c !== ""
+  );
+  if (commit === undefined) return records;
+  const current = records.filter((r) => r.attributes.commit === commit);
+  return current.length > 0 ? current : records;
+}
 
 /** Explicit token, then GITHUB_TOKEN / GH_TOKEN, then `gh auth token`. */
 export async function resolveGithubToken(
@@ -521,15 +556,16 @@ async function releaseNoteAdvisories(
 ): Promise<{ advisories: Advisory[]; sources: SourceNote[] }> {
   const files: NotesFile[] = [];
   const sources: SourceNote[] = [];
-  const failure = (source: string, error: unknown) =>
+  const failure = (source: string, error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
     sources.push({
       source,
       ok: false,
-      note: (error instanceof Error ? error.message : String(error)).slice(
-        0,
-        200,
-      ),
+      note: (message.includes("HTTP 404")
+        ? `${message}; the URL may name a series or tag the target version does not use`
+        : message).slice(0, 200),
     });
+  };
   const sourceUrl = input
     ? candidateUrl(input.sourceUrl, item.target)
     : undefined;
@@ -571,8 +607,10 @@ async function releaseNoteAdvisories(
       });
     } else {
       try {
+        // Only notes are read from this download, but an http:// one could be
+        // altered on the way, so ask for the https:// address of the same file.
         const artifact = await downloadArtifact(
-          sourceUrl,
+          sourceUrl.replace(/^http:\/\//, "https://"),
           join(repoDir, ".swamp", "mere", "downloads"),
           providers.signal,
           providers.fetcher,
@@ -836,10 +874,7 @@ export const model = {
         context: UpstreamContext,
       ) => {
         const providers = await providersFor(context);
-        const records = await context.readModelData(
-          args.recipeBinding,
-          "recipe",
-        );
+        const records = await currentRecipeRecords(context, args.recipeBinding);
         if (records.length === 0) {
           throw new Error(
             `no recipe data in "${args.recipeBinding}"; run its scan first`,
@@ -897,13 +932,30 @@ export const model = {
           args.upstreamBinding,
           "upstream",
         );
+        if (records.length === 0) {
+          throw new Error(
+            `no upstream data in "${args.upstreamBinding}"; run its scanLatest first`,
+          );
+        }
+        const recipeRecords = await currentRecipeRecords(
+          context,
+          args.recipeBinding,
+        );
+        if (recipeRecords.length === 0) {
+          throw new Error(
+            `no recipe data in "${args.recipeBinding}"; run its scan first`,
+          );
+        }
+        const existing = new Set(
+          recipeRecords.map((r) => String(r.attributes.name)),
+        );
         const wanted = new Set(args.recipes);
         const pending = records.map((r) => UpstreamSchema.parse(r.attributes))
           .flatMap((u) => {
             const target = [u.latestInSeries, u.latestVersion].find((v) =>
               v !== undefined && compareVersions(v, u.currentVersion) > 0
             );
-            return u.isNewer && target &&
+            return u.isNewer && target && existing.has(u.name) &&
                 (wanted.size === 0 || wanted.has(u.name))
               ? [{
                 name: u.name,
@@ -913,20 +965,6 @@ export const model = {
               }]
               : [];
           });
-        if (records.length === 0) {
-          throw new Error(
-            `no upstream data in "${args.upstreamBinding}"; run its scanLatest first`,
-          );
-        }
-        const recipeRecords = await context.readModelData(
-          args.recipeBinding,
-          "recipe",
-        );
-        if (recipeRecords.length === 0) {
-          throw new Error(
-            `no recipe data in "${args.recipeBinding}"; run its scan first`,
-          );
-        }
         const recipes: RecipeContext[] = recipeRecords.map((r) => ({
           name: String(r.attributes.name),
           depends: (r.attributes.depends ?? []) as string[],
@@ -937,6 +975,8 @@ export const model = {
           item: (typeof pending)[number];
           result: ReturnType<typeof applyRecipeContext>;
           started: number;
+          notAffected: string[];
+          otherProducts: { id: string; product: string }[];
         }[] = new Array(pending.length);
         let next = 0;
         await Promise.all(
@@ -974,7 +1014,13 @@ export const model = {
                 recipes.find((recipe) => recipe.name === item.name),
                 recipes,
               );
-              gathered[index] = { item, result, started };
+              gathered[index] = {
+                item,
+                result,
+                started,
+                notAffected: [],
+                otherProducts: [],
+              };
             }
           }),
         );
@@ -986,9 +1032,26 @@ export const model = {
               signal,
               ...(base.nvdApiKey ? { apiKey: base.nvdApiKey } : {}),
             }, args.nvdMaxLookups);
-            for (const { result } of gathered) {
+            for (const entry of gathered) {
+              const { item, result } = entry;
               if (result.advisories.length === 0) continue;
               applyEnrichment(result.advisories, enrichment);
+              const review = reviewNotesAdvisories(
+                result.advisories,
+                enrichment,
+                {
+                  names: [item.name, args.nameAliases[item.name]].filter((n) =>
+                    n !== undefined
+                  ),
+                  current: item.current,
+                },
+              );
+              result.advisories = review.advisories;
+              entry.notAffected = review.notAffected;
+              entry.otherProducts = review.otherProducts;
+              if (result.advisories.length === 0 && result.status === "fixed") {
+                result.status = statusWithoutAdvisories(result);
+              }
               result.sources.push({
                 source: "nvd",
                 ok: enrichment.notes.length === 0,
@@ -1000,13 +1063,18 @@ export const model = {
           }
         }
         const handles: { name: string }[] = [];
-        for (const { item, result, started } of gathered) {
+        for (
+          const { item, result, started, notAffected, otherProducts }
+            of gathered
+        ) {
           handles.push(
             await context.writeResource("advisory", `advisory-${item.name}`, {
               name: item.name,
               currentVersion: item.current,
               targetVersion: item.target,
               ...result,
+              notAffected,
+              otherProducts,
               checkedAt: new Date().toISOString(),
               durationMs: performance.now() - started,
               schemaVersion: 1,

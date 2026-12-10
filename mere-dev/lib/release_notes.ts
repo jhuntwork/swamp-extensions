@@ -146,14 +146,22 @@ export function idsFromNotes(
   current: string,
   target: string,
 ): NotesResult {
-  const ids = new Map<string, NoteId>();
+  const fresh = new Map<string, NoteId>();
+  // IDs that notes for the current or an older version already announce. A
+  // maintenance release often repeats them ("merges up the fix that appears
+  // in v2.53.1 to address CVE-..."), and they are not new.
+  const older = new Set<string>();
   const skipped: string[] = [];
   for (const file of files) {
     const single = fileVersion(file.path);
     if (single !== undefined) {
       if (inRange(single, current, target)) {
         for (const id of pickIds(file.text, single, file.path)) {
-          if (!ids.has(id.id)) ids.set(id.id, id);
+          if (!fresh.has(id.id)) fresh.set(id.id, id);
+        }
+      } else if (compareVersions(single, current) <= 0) {
+        for (const id of pickIds(file.text, single, file.path)) {
+          older.add(id.id);
         }
       }
       continue;
@@ -163,23 +171,21 @@ export function idsFromNotes(
       skipped.push(`${file.path}: no version headings to scope by`);
       continue;
     }
-    const older = new Set<string>();
-    const fresh: NoteId[] = [];
     for (const part of parts) {
       if (inRange(part.version, current, target)) {
-        fresh.push(...pickIds(part.text, part.version, file.path));
+        for (const id of pickIds(part.text, part.version, file.path)) {
+          if (!fresh.has(id.id)) fresh.set(id.id, id);
+        }
       } else if (compareVersions(part.version, current) <= 0) {
         for (const id of pickIds(part.text, part.version, file.path)) {
           older.add(id.id);
         }
       }
     }
-    for (const id of fresh) {
-      if (!older.has(id.id) && !ids.has(id.id)) ids.set(id.id, id);
-    }
   }
   return {
-    ids: [...ids.values()].sort((a, b) => a.id.localeCompare(b.id)),
+    ids: [...fresh.values()].filter((id) => !older.has(id.id))
+      .sort((a, b) => a.id.localeCompare(b.id)),
     skipped,
   };
 }
@@ -187,7 +193,15 @@ export function idsFromNotes(
 const NOTES_NAME =
   /^(news|changes|changelog|history|release[-_]?notes?|relnotes|whats?[-_]?new)([-_.].*)?$/i;
 
-/** Archive members worth reading for release notes, at most `limit`. */
+/** How many per-version notes files at or below the current version to read. */
+const OLDER_NOTES = 6;
+
+/**
+ * Archive members worth reading for release notes, at most `limit`: the
+ * per-version files in range, the cumulative notes files, and the newest few
+ * per-version files at or below the current version, which show what was
+ * already fixed.
+ */
 export function notesMembers(
   members: string[],
   current: string,
@@ -195,6 +209,7 @@ export function notesMembers(
   limit = 40,
 ): string[] {
   const chosen: string[] = [];
+  const older: { member: string; version: string }[] = [];
   for (const member of members) {
     if (member.endsWith("/")) continue;
     const parts = member.split("/").filter((part) => part !== "");
@@ -205,6 +220,9 @@ export function notesMembers(
     const single = fileVersion(parts.slice(1).join("/"));
     if (single !== undefined) {
       if (inRange(single, current, target)) chosen.push(member);
+      else if (compareVersions(single, current) <= 0) {
+        older.push({ member, version: single });
+      }
     } else if (
       NOTES_NAME.test(base) &&
       (inside.length === 0 ||
@@ -213,5 +231,9 @@ export function notesMembers(
       chosen.push(member);
     }
   }
-  return chosen.slice(0, limit);
+  older.sort((a, b) => compareVersions(b.version, a.version));
+  return [
+    ...chosen.slice(0, Math.max(0, limit - OLDER_NOTES)),
+    ...older.slice(0, OLDER_NOTES).map((o) => o.member),
+  ].slice(0, limit);
 }

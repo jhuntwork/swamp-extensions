@@ -4,6 +4,8 @@ import { compareVersions, versionFromTag } from "./versions.ts";
 import { type NotesFile, notesMembers } from "./release_notes.ts";
 
 const MAX_NOTES_BYTES = 2 * 1024 * 1024;
+/** Releases at or below the current version to read, to see what was already fixed. */
+const OLDER_RELEASES = 5;
 const ARCHIVE = /\.(tar\.(?:gz|xz|bz2|zst)|tgz|txz|tbz2?|tzst)$/i;
 
 export interface GithubNotesProviders {
@@ -44,6 +46,8 @@ export async function githubReleaseNotes(
   }[];
   const files: NotesFile[] = [];
   const seen = new Set<string>();
+  let inRange = 0;
+  let older = 0;
   for (const release of releases) {
     if (release.draft || release.prerelease || !release.body) continue;
     for (const prefix of prefixes) {
@@ -54,6 +58,14 @@ export async function githubReleaseNotes(
         compareVersions(version, target) <= 0
       ) {
         seen.add(version);
+        inRange++;
+        files.push({ path: `releases/${version}`, text: release.body });
+      } else if (
+        compareVersions(version, current) <= 0 && older < OLDER_RELEASES
+      ) {
+        // What the current and earlier releases already announced.
+        seen.add(version);
+        older++;
         files.push({ path: `releases/${version}`, text: release.body });
       }
       break;
@@ -61,7 +73,7 @@ export async function githubReleaseNotes(
   }
   return {
     files,
-    note: `${files.length} release${files.length === 1 ? "" : "s"} in range`,
+    note: `${inRange} release${inRange === 1 ? "" : "s"} in range`,
   };
 }
 
