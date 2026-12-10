@@ -1,4 +1,5 @@
 import { assertEquals, assertRejects } from "./lib/assert_test.ts";
+import { join } from "node:path";
 import { downloadArtifact, model } from "./source.ts";
 
 Deno.test("source hashes streamed bytes and stores the exact artifact", async () => {
@@ -204,7 +205,10 @@ Deno.test("scanAdvisories writes one advisory per pending bump and skips current
   };
   // deno-lint-ignore no-explicit-any
   const method = (model.methods as any).scanAdvisories;
-  const args = method.arguments.parse({ ecosystems: ["Alpine:v3.23"] });
+  const args = method.arguments.parse({
+    ecosystems: ["Alpine:v3.23"],
+    enrich: false,
+  });
   const result = await method.execute(args, context);
   assertEquals(result.dataHandles.length, 3);
   assertEquals(Object.keys(written).sort(), [
@@ -308,6 +312,7 @@ Deno.test("scanAdvisories reports patched advisories and embedded recipes from t
   await method.execute(
     method.arguments.parse({
       ecosystems: ["Alpine:v3.23"],
+      enrich: false,
       recipeBinding: "recipes",
     }),
     context,
@@ -350,5 +355,316 @@ Deno.test("scanAdvisories fails when the recipe binding has no data", async () =
       }),
     Error,
     "run its scan first",
+  );
+});
+
+async function tarball(
+  files: Record<string, string>,
+  top: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const dir = await Deno.makeTempDir({ prefix: "scan-tarball-" });
+  try {
+    for (const [path, text] of Object.entries(files)) {
+      const full = join(dir, "src", top, path);
+      await Deno.mkdir(join(full, ".."), { recursive: true });
+      await Deno.writeTextFile(full, text);
+    }
+    const out = join(dir, "out.tar.gz");
+    const result = await new Deno.Command("tar", {
+      args: ["-czf", out, "-C", join(dir, "src"), top],
+    }).output();
+    if (!result.success) throw new Error("tar failed");
+    return await Deno.readFile(out);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+function notesScan(opts: {
+  sourceUrl: string;
+  name: string;
+  fetcher: typeof fetch;
+  repoDir?: string;
+  args?: Record<string, unknown>;
+}) {
+  const upstream = {
+    attributes: {
+      name: opts.name,
+      currentVersion: "1.0.0",
+      latestVersion: "1.0.1",
+      latestInSeries: "1.0.1",
+      isNewer: true,
+      provider: "github",
+      candidateUrl: "",
+      checkedAt: "2026-12-10T00:00:00Z",
+      durationMs: 1,
+      schemaVersion: 1,
+    },
+  };
+  const recipe = {
+    attributes: {
+      name: opts.name,
+      version: "1.0.0",
+      url: "https://example.org/",
+      depends: [],
+      packages: [{ name: opts.name }],
+      sources: [{
+        url: opts.sourceUrl,
+        isLocal: false,
+        interpolatesVersion: true,
+      }],
+    },
+  };
+  const written: Record<string, Record<string, unknown>> = {};
+  const context = {
+    signal: new AbortController().signal,
+    repoDir: opts.repoDir,
+    globalArgs: { githubToken: "t", anityaBaseUrl: "https://example.org" },
+    fetcher: opts.fetcher,
+    readModelData: (binding: string) =>
+      Promise.resolve(binding === "recipes" ? [recipe] : [upstream]),
+    writeResource: (
+      _s: string,
+      name: string,
+      data: Record<string, unknown>,
+    ) => {
+      written[name] = data;
+      return Promise.resolve({ name });
+    },
+  };
+  // deno-lint-ignore no-explicit-any
+  const method = (model.methods as any).scanAdvisories;
+  const args = method.arguments.parse({
+    ecosystems: ["Alpine:v3.23"],
+    recipeBinding: "recipes",
+    ...opts.args,
+  });
+  return { run: () => method.execute(args, context), written };
+}
+
+Deno.test("scanAdvisories reads GitHub release notes and enriches the CVE from NVD and CISA", async () => {
+  const urls: string[] = [];
+  const fetcher: typeof fetch = (input) => {
+    const url = String(input);
+    urls.push(url);
+    if (url.includes("/v1/query")) return Promise.resolve(Response.json({}));
+    if (url.includes("/releases?")) {
+      return Promise.resolve(Response.json([
+        {
+          tag_name: "v1.0.1",
+          body: "Security: fixes CVE-2026-5001 in the parser.",
+        },
+        { tag_name: "v1.0.0", body: "Fixes CVE-2026-4000." },
+      ]));
+    }
+    if (url.includes("/security-advisories")) {
+      return Promise.resolve(Response.json([]));
+    }
+    if (url.includes("cisa.gov")) {
+      return Promise.resolve(
+        Response.json({ vulnerabilities: [{ cveID: "CVE-2026-5001" }] }),
+      );
+    }
+    if (url.includes("nvd.nist.gov")) {
+      return Promise.resolve(Response.json({
+        vulnerabilities: [{
+          cve: {
+            id: "CVE-2026-5001",
+            published: "2026-11-16T21:17:18.907",
+            metrics: {
+              cvssMetricV31: [{
+                type: "Primary",
+                cvssData: {
+                  version: "3.1",
+                  baseScore: 7.5,
+                  baseSeverity: "HIGH",
+                },
+              }],
+            },
+          },
+        }],
+      }));
+    }
+    return Promise.reject(new Error(`unexpected request ${url}`));
+  };
+  const { run, written } = notesScan({
+    name: "libfoo",
+    sourceUrl:
+      "https://github.com/o/libfoo/releases/download/v${recipe.version}/libfoo-${recipe.version}.tar.gz",
+    fetcher,
+  });
+  await run();
+  const record = written["advisory-libfoo"] as {
+    status: string;
+    advisories: {
+      id: string;
+      source: string;
+      fixedIn?: string;
+      cvss?: number;
+      severity?: string;
+      knownExploited?: boolean;
+    }[];
+    sources: { source: string; ok: boolean }[];
+  };
+  assertEquals(record.status, "fixed");
+  assertEquals(record.advisories.length, 1);
+  assertEquals(record.advisories[0], {
+    id: "CVE-2026-5001",
+    aliases: [],
+    source: "notes",
+    fixedIn: "1.0.1",
+    summary: "Security: fixes CVE-2026-5001 in the parser.",
+    cvss: 7.5,
+    severity: "high",
+    knownExploited: true,
+    published: "2026-11-16T21:17:18.907",
+  });
+  assertEquals(
+    record.sources.filter((s) =>
+      s.source.startsWith("notes") || s.source === "nvd"
+    ).map((s) => [s.source, s.ok]),
+    [
+      ["notes:github-releases", true],
+      ["notes", true],
+      ["nvd", true],
+    ],
+  );
+});
+
+Deno.test("scanAdvisories reads the notes inside the tarball only for the recipes it is asked to", async () => {
+  const archive = await tarball({
+    "Documentation/RelNotes/1.0.1.adoc":
+      "Git v1.0.1 Release Notes\n\nThis addresses CVE-2026-6001 and CVE-2026-6002.\n",
+    "NEWS": "Version 1.0.1\n\nFixes CVE-2026-6003.\n\nVersion 1.0.0\n\nold\n",
+  }, "gitlike-1.0.1");
+  const requested: string[] = [];
+  const fetcher: typeof fetch = (input) => {
+    const url = String(input);
+    requested.push(url);
+    if (url.includes("/v1/query")) return Promise.resolve(Response.json({}));
+    if (url.endsWith("gitlike-1.0.1.tar.gz")) {
+      return Promise.resolve(new Response(archive));
+    }
+    return Promise.reject(new Error(`unexpected request ${url}`));
+  };
+  const repoDir = await Deno.makeTempDir({ prefix: "scan-repo-" });
+  try {
+    const sourceUrl =
+      "https://example.org/dist/gitlike-${recipe.version}.tar.gz";
+    const without = notesScan({
+      name: "gitlike",
+      sourceUrl,
+      fetcher,
+      repoDir,
+      args: { enrich: false },
+    });
+    await without.run();
+    assertEquals(requested.some((u) => u.endsWith(".tar.gz")), false);
+    assertEquals(
+      (without.written["advisory-gitlike"].advisories as unknown[]).length,
+      0,
+    );
+
+    const deep = notesScan({
+      name: "gitlike",
+      sourceUrl,
+      fetcher,
+      repoDir,
+      args: { enrich: false, deepNotes: ["gitlike"] },
+    });
+    await deep.run();
+    const record = deep.written["advisory-gitlike"] as {
+      status: string;
+      advisories: { id: string; fixedIn?: string }[];
+      sources: { source: string; ok: boolean; note?: string }[];
+    };
+    assertEquals(record.status, "fixed");
+    assertEquals(record.advisories.map((a) => [a.id, a.fixedIn]), [
+      ["CVE-2026-6001", "1.0.1"],
+      ["CVE-2026-6002", "1.0.1"],
+      ["CVE-2026-6003", "1.0.1"],
+    ]);
+    assertEquals(
+      record.sources.find((s) => s.source === "notes:tarball")?.note,
+      "read 2 notes files",
+    );
+  } finally {
+    await Deno.remove(repoDir, { recursive: true });
+  }
+});
+
+Deno.test("scanAdvisories records a tarball over the size limit and keeps going", async () => {
+  const filler = Array.from({ length: 40 }, () => {
+    const bytes = new Uint8Array(48_000);
+    for (let i = 0; i < bytes.length; i += 65_536) {
+      crypto.getRandomValues(
+        bytes.subarray(i, Math.min(i + 65_536, bytes.length)),
+      );
+    }
+    return btoa(String.fromCharCode(...bytes));
+  }).join("\n");
+  const archive = await tarball({
+    "NEWS": "Version 1.0.1\n\nFixes CVE-2026-7001.\n\nVersion 1.0.0\n\nold\n",
+    "filler.txt": filler,
+  }, "big-1.0.1");
+  assertEquals(archive.length > 1024 * 1024, true);
+  const fetcher: typeof fetch = (input) =>
+    String(input).includes("/v1/query")
+      ? Promise.resolve(Response.json({}))
+      : Promise.resolve(new Response(archive));
+  const repoDir = await Deno.makeTempDir({ prefix: "scan-repo-" });
+  try {
+    const scan = notesScan({
+      name: "big",
+      sourceUrl: "https://example.org/big-${recipe.version}.tar.gz",
+      fetcher,
+      repoDir,
+      args: { enrich: false, deepNotes: ["big"], maxTarballMiB: 1 },
+    });
+    await scan.run();
+    const record = scan.written["advisory-big"] as {
+      status: string;
+      advisories: unknown[];
+      sources: { source: string; ok: boolean; note?: string }[];
+    };
+    assertEquals(record.advisories, []);
+    assertEquals(record.sources.find((s) => s.source === "notes:tarball"), {
+      source: "notes:tarball",
+      ok: false,
+      note: "tarball is larger than 1 MiB",
+    });
+  } finally {
+    await Deno.remove(repoDir, { recursive: true });
+  }
+});
+
+Deno.test("scanAdvisories makes no NVD request when enrichment is off", async () => {
+  const urls: string[] = [];
+  const fetcher: typeof fetch = (input, init) => {
+    urls.push(String(input));
+    if (!String(input).includes("/v1/query")) {
+      return Promise.resolve(Response.json([]));
+    }
+    const affected = JSON.parse(String(init?.body)).version === "1.0.0";
+    return Promise.resolve(
+      Response.json(
+        affected ? { vulns: [{ id: "ALPINE-CVE-2026-8001" }] } : {},
+      ),
+    );
+  };
+  const { run, written } = notesScan({
+    name: "libbar",
+    sourceUrl: "https://example.org/libbar-${recipe.version}.tar.gz",
+    fetcher,
+    args: { enrich: false },
+  });
+  await run();
+  assertEquals(
+    urls.some((u) => u.includes("nvd.nist.gov") || u.includes("cisa.gov")),
+    false,
+  );
+  assertEquals(
+    (written["advisory-libbar"].advisories as { cvss?: number }[])[0].cvss,
+    undefined,
   );
 });
