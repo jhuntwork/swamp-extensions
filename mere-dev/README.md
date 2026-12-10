@@ -176,6 +176,39 @@ The scan also reads each recipe's scan data (`recipeBinding`, default
   users only when those recipes are rebuilt, and `dependents` names them. A
   bump of such a recipe protects no one by itself.
 
+The scan can also read upstream's release notes, for fixes OSV has not indexed
+yet. A security release is often announced in the project's own notes days
+before any database lists it, as git 2.53.1 was:
+
+- For a recipe with a GitHub repository, the bodies of the GitHub releases
+  between the current and target versions are read. This needs no extra
+  download.
+- For the recipes named in `deepNotes`, the source tarball at the target
+  version is downloaded (at most `maxTarballMiB`, default 100) and its notes
+  files are read: top-level `NEWS`, `CHANGES`, `ChangeLog`, `RELEASE-NOTES` and
+  similar, `doc/` and `docs/` copies, and per-version files such as
+  `Documentation/RelNotes/2.53.1.adoc`. Notes in bundled third-party
+  directories are ignored. Only named regular files are extracted, and a link
+  is never read.
+
+Notes are scoped to the versions after the current one up to the target. A
+cumulative file is split at its version headings; a file whose headings cannot
+be recognized is skipped and reported, not guessed. An ID counts when it leads
+a list entry or sits in a paragraph that announces a fix, so "In response to
+CVE-2019-1348, ..." does not make that CVE a fix in this release. An ID that
+also appears in an older section is dropped. IDs found this way have `source`
+`notes` and `fixedIn` set to the version of the notes. The match is by wording,
+so a release that names a fix without a CVE or GHSA ID is not found.
+
+Every CVE ID is then looked up in NVD for its CVSS score, severity and
+publication date, and in CISA's catalog for `knownExploited`. NVD allows five
+requests per 30 seconds without a key, so lookups are paced at one every 6.5
+seconds and limited to `nvdMaxLookups` (default 40) per scan, interleaved
+across recipes. Set `nvdApiKey` on the behavior for a faster pace. A severity
+that OSV or GitHub already gave is kept. Set `enrich: false` to skip the
+lookups. Requests go only to NVD, CISA, GitHub and OSV, never anywhere else.
+`recipes` limits a scan to the named recipes.
+
 ## Testing a signed candidate in QEMU
 
 Run `recipe-candidate-smoke` on a trusted local Mere Linux checkout with a

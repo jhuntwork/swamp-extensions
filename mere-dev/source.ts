@@ -12,13 +12,21 @@ import {
 import { runCommand } from "./lib/runner.ts";
 import {
   advisoriesForBump,
+  type Advisory,
   type AdvisoryProviders,
+  applyEnrichment,
   applyRecipeContext,
+  idsToEnrich,
   type RecipeContext,
+  type SourceNote,
 } from "./lib/advisories.ts";
+import { enrichIds } from "./lib/nvd.ts";
+import { archiveNotes, githubReleaseNotes } from "./lib/notes_sources.ts";
+import { idsFromNotes, type NotesFile } from "./lib/release_notes.ts";
 import {
   bumpKind,
   compareVersions,
+  inferTagPrefix,
   normalizePatchSuffix,
 } from "./lib/versions.ts";
 
@@ -27,6 +35,10 @@ const GlobalArgs = z.object({
     "Optional. Falls back to GITHUB_TOKEN, GH_TOKEN, then `gh auth token`.",
   ),
   anityaBaseUrl: z.string().url().default("https://release-monitoring.org"),
+  nvdApiKey: z.string().default("").meta({ sensitive: true }).describe(
+    "Optional NVD API key. Without one, NVD lookups are paced at one every " +
+      "6.5 seconds.",
+  ),
 });
 
 const FetchHashArgs = z.object({ url: z.string().url() });
@@ -292,10 +304,13 @@ const AdvisorySchema = z.object({
   advisories: z.array(z.object({
     id: z.string(),
     aliases: z.array(z.string()),
-    source: z.enum(["osv", "ghsa"]),
+    source: z.enum(["osv", "ghsa", "notes"]),
     severity: z.string().optional(),
     summary: z.string().optional(),
     fixedIn: z.string().optional(),
+    cvss: z.number().optional(),
+    knownExploited: z.boolean().optional(),
+    published: z.string().optional(),
   })),
   alreadyPatched: z.array(z.string()).default([]).describe(
     "Advisories the bump fixes that the recipe already patches, found by CVE " +
@@ -335,6 +350,25 @@ const ScanAdvisoriesArgs = z.object({
     "Recipe name to package name, for recipes the ecosystems name differently.",
   ),
   concurrency: z.number().int().min(1).max(8).default(4),
+  recipes: z.array(z.string().min(1)).default([]).describe(
+    "Scan only these recipes. Empty scans every recipe with a newer version.",
+  ),
+  deepNotes: z.array(z.string().min(1)).default([]).describe(
+    "Recipes whose source tarball at the target version is downloaded to " +
+      "read the release notes inside it. This finds fixes OSV has not " +
+      "indexed yet, for projects with no GitHub releases, but downloads " +
+      "the whole tarball, so name only the recipes you want checked.",
+  ),
+  maxTarballMiB: z.number().int().min(1).max(1024).default(100).describe(
+    "Skip the release notes of a tarball larger than this.",
+  ),
+  enrich: z.boolean().default(true).describe(
+    "Look up CVSS, severity and known-exploited status for CVE IDs in NVD " +
+      "and CISA's catalog.",
+  ),
+  nvdMaxLookups: z.number().int().min(0).max(1000).default(40).describe(
+    "Most NVD lookups per scan. Lookups are interleaved across recipes.",
+  ),
 });
 
 const ScanLatestArgs = z.object({
@@ -385,6 +419,7 @@ async function providersFor(context: UpstreamContext) {
     githubToken: await resolveGithubToken(globals.githubToken, context.signal),
     anityaBaseUrl: globals.anityaBaseUrl,
     signal: AbortSignal.any([context.signal, AbortSignal.timeout(300_000)]),
+    nvdApiKey: globals.nvdApiKey,
   };
 }
 
@@ -465,6 +500,131 @@ async function lookupOne(
     durationMs: performance.now() - started,
     schemaVersion: 1,
   });
+}
+
+/**
+ * Advisories named in upstream's release notes for the versions after the
+ * current one up to the target: GitHub release bodies when the recipe has a
+ * GitHub repository, and the notes files inside the target tarball for the
+ * recipes the caller names. A source that fails is noted, not thrown.
+ */
+async function releaseNoteAdvisories(
+  item: { name: string; current: string; target: string },
+  input: LookupInput | undefined,
+  args: z.infer<typeof ScanAdvisoriesArgs>,
+  providers: {
+    fetcher: typeof fetch;
+    signal: AbortSignal;
+    githubToken?: string;
+  },
+  repoDir: string | undefined,
+): Promise<{ advisories: Advisory[]; sources: SourceNote[] }> {
+  const files: NotesFile[] = [];
+  const sources: SourceNote[] = [];
+  const failure = (source: string, error: unknown) =>
+    sources.push({
+      source,
+      ok: false,
+      note: (error instanceof Error ? error.message : String(error)).slice(
+        0,
+        200,
+      ),
+    });
+  const sourceUrl = input
+    ? candidateUrl(input.sourceUrl, item.target)
+    : undefined;
+  const override = input?.override?.github?.split("/");
+  const repo = override?.length === 2
+    ? { owner: override[0], repo: override[1] }
+    : githubRepo(sourceUrl ?? "", input?.url ?? "");
+  if (repo && input) {
+    const prefixes = input.override?.tagPrefix !== undefined
+      ? [input.override.tagPrefix]
+      : [...new Set([inferTagPrefix(input.sourceUrl), "v", ""])]
+        .filter((p): p is string => p !== undefined);
+    try {
+      const found = await githubReleaseNotes(
+        repo,
+        item.current,
+        item.target,
+        prefixes,
+        providers,
+      );
+      files.push(...found.files);
+      sources.push({
+        source: "notes:github-releases",
+        ok: true,
+        note: found.note,
+      });
+    } catch (error) {
+      failure("notes:github-releases", error);
+    }
+  }
+  if (args.deepNotes.includes(item.name)) {
+    if (!repoDir || !sourceUrl) {
+      sources.push({
+        source: "notes:tarball",
+        ok: false,
+        note: !repoDir
+          ? "no repository directory to cache the download"
+          : "the source URL has no version to substitute",
+      });
+    } else {
+      try {
+        const artifact = await downloadArtifact(
+          sourceUrl,
+          join(repoDir, ".swamp", "mere", "downloads"),
+          providers.signal,
+          providers.fetcher,
+        );
+        if (artifact.bytes > args.maxTarballMiB * 1024 * 1024) {
+          sources.push({
+            source: "notes:tarball",
+            ok: false,
+            note: `tarball is larger than ${args.maxTarballMiB} MiB`,
+          });
+        } else {
+          const found = await archiveNotes(
+            artifact.path,
+            item.current,
+            item.target,
+            providers.signal,
+            sourceUrl,
+          );
+          files.push(...found.files);
+          sources.push({
+            source: "notes:tarball",
+            ok: true,
+            note: found.note,
+          });
+        }
+      } catch (error) {
+        failure("notes:tarball", error);
+      }
+    }
+  }
+  const { ids, skipped } = idsFromNotes(files, item.current, item.target);
+  if (files.length > 0 || skipped.length > 0) {
+    sources.push({
+      source: "notes",
+      ok: true,
+      note: `${ids.length} ID${
+        ids.length === 1 ? "" : "s"
+      } in ${files.length} file${files.length === 1 ? "" : "s"}${
+        skipped.length ? `; skipped: ${skipped.join("; ")}` : ""
+      }`.slice(0, 300),
+    });
+  }
+  return {
+    advisories: ids.map((id) => ({
+      id: id.id,
+      aliases: [],
+      source: "notes" as const,
+      ...(id.version ? { fixedIn: id.version } : {}),
+      summary: id.line.slice(0, 200),
+    })),
+    sources,
+  };
 }
 
 /** Behavior that resolves upstream versions and hashes source artifacts. */
@@ -721,9 +881,14 @@ export const model = {
         context: UpstreamContext,
       ) => {
         const base = await providersFor(context);
+        // NVD pacing and tarball downloads outlast the default five minutes.
+        const signal = AbortSignal.any([
+          context.signal,
+          AbortSignal.timeout(30 * 60_000),
+        ]);
         const providers: AdvisoryProviders = {
           fetcher: base.fetcher,
-          signal: base.signal,
+          signal,
           ...(base.githubToken ? { githubToken: base.githubToken } : {}),
           ecosystems: args.ecosystems,
           nameAliases: args.nameAliases,
@@ -732,12 +897,14 @@ export const model = {
           args.upstreamBinding,
           "upstream",
         );
+        const wanted = new Set(args.recipes);
         const pending = records.map((r) => UpstreamSchema.parse(r.attributes))
           .flatMap((u) => {
             const target = [u.latestInSeries, u.latestVersion].find((v) =>
               v !== undefined && compareVersions(v, u.currentVersion) > 0
             );
-            return u.isNewer && target
+            return u.isNewer && target &&
+                (wanted.size === 0 || wanted.has(u.name))
               ? [{
                 name: u.name,
                 current: u.currentVersion,
@@ -766,41 +933,86 @@ export const model = {
           packages: (r.attributes.packages ?? []) as { name: string }[],
           sources: (r.attributes.sources ?? []) as { url: string }[],
         }));
-        const handles: { name: string }[] = new Array(pending.length);
+        const gathered: {
+          item: (typeof pending)[number];
+          result: ReturnType<typeof applyRecipeContext>;
+          started: number;
+        }[] = new Array(pending.length);
         let next = 0;
         await Promise.all(
           Array.from({ length: args.concurrency }, async () => {
             while (next < pending.length) {
-              context.signal.throwIfAborted();
+              signal.throwIfAborted();
               const index = next++;
               const item = pending[index];
               const started = performance.now();
+              const attributes = recipeRecords.find((r) =>
+                String(r.attributes.name) === item.name
+              )?.attributes;
+              const notes = await releaseNoteAdvisories(
+                item,
+                attributes ? recipeToInput(attributes) : undefined,
+                args,
+                {
+                  fetcher: base.fetcher,
+                  signal,
+                  githubToken: base.githubToken,
+                },
+                context.repoDir,
+              );
               const result = applyRecipeContext(
-                await advisoriesForBump({
-                  name: item.name,
-                  current: item.current,
-                  target: item.target,
-                  ...(item.repo ? { githubRepo: item.repo } : {}),
-                }, providers),
+                await advisoriesForBump(
+                  {
+                    name: item.name,
+                    current: item.current,
+                    target: item.target,
+                    ...(item.repo ? { githubRepo: item.repo } : {}),
+                  },
+                  providers,
+                  notes,
+                ),
                 recipes.find((recipe) => recipe.name === item.name),
                 recipes,
               );
-              handles[index] = await context.writeResource(
-                "advisory",
-                `advisory-${item.name}`,
-                {
-                  name: item.name,
-                  currentVersion: item.current,
-                  targetVersion: item.target,
-                  ...result,
-                  checkedAt: new Date().toISOString(),
-                  durationMs: performance.now() - started,
-                  schemaVersion: 1,
-                },
-              );
+              gathered[index] = { item, result, started };
             }
           }),
         );
+        if (args.enrich) {
+          const ids = idsToEnrich(gathered.map((g) => g.result));
+          if (ids.length > 0) {
+            const enrichment = await enrichIds(ids, {
+              fetcher: base.fetcher,
+              signal,
+              ...(base.nvdApiKey ? { apiKey: base.nvdApiKey } : {}),
+            }, args.nvdMaxLookups);
+            for (const { result } of gathered) {
+              if (result.advisories.length === 0) continue;
+              applyEnrichment(result.advisories, enrichment);
+              result.sources.push({
+                source: "nvd",
+                ok: enrichment.notes.length === 0,
+                ...(enrichment.notes.length
+                  ? { note: enrichment.notes.join("; ").slice(0, 300) }
+                  : {}),
+              });
+            }
+          }
+        }
+        const handles: { name: string }[] = [];
+        for (const { item, result, started } of gathered) {
+          handles.push(
+            await context.writeResource("advisory", `advisory-${item.name}`, {
+              name: item.name,
+              currentVersion: item.current,
+              targetVersion: item.target,
+              ...result,
+              checkedAt: new Date().toISOString(),
+              durationMs: performance.now() - started,
+              schemaVersion: 1,
+            }),
+          );
+        }
         return { dataHandles: handles };
       },
     },

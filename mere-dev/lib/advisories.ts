@@ -1,3 +1,4 @@
+import type { Enrichment } from "./nvd.ts";
 import { compareVersions } from "./versions.ts";
 
 /** One security advisory that applies to the current version of a recipe. */
@@ -5,11 +6,17 @@ export interface Advisory {
   /** CVE ID when one exists, otherwise the database's own ID. */
   id: string;
   aliases: string[];
-  source: "osv" | "ghsa";
+  source: "osv" | "ghsa" | "notes";
   severity?: string;
   summary?: string;
   /** Version that fixes it, when the source states one. */
   fixedIn?: string;
+  /** CVSS base score from NVD. */
+  cvss?: number;
+  /** True when CISA's catalog lists the CVE as exploited in the wild. */
+  knownExploited?: boolean;
+  /** When NVD published the CVE. */
+  published?: string;
 }
 
 export interface SourceNote {
@@ -292,7 +299,9 @@ export function mergeAdvisories(lists: Advisory[][]): Advisory[] {
   const byId = new Map<string, Advisory>();
   for (const advisory of lists.flat()) {
     const known = byId.get(advisory.id) ??
-      [...byId.values()].find((a) => a.aliases.includes(advisory.id));
+      [...byId.values()].find((a) =>
+        a.aliases.includes(advisory.id) || advisory.aliases.includes(a.id)
+      );
     if (!known) {
       byId.set(advisory.id, { ...advisory, aliases: [...advisory.aliases] });
       continue;
@@ -300,6 +309,9 @@ export function mergeAdvisories(lists: Advisory[][]): Advisory[] {
     known.severity ??= advisory.severity;
     known.summary ??= advisory.summary;
     known.fixedIn ??= advisory.fixedIn;
+    known.cvss ??= advisory.cvss;
+    known.knownExploited ??= advisory.knownExploited;
+    known.published ??= advisory.published;
     for (const alias of [advisory.id, ...advisory.aliases]) {
       if (alias !== known.id && !known.aliases.includes(alias)) {
         known.aliases.push(alias);
@@ -318,6 +330,11 @@ export async function advisoriesForBump(
     githubRepo?: { owner: string; repo: string };
   },
   providers: AdvisoryProviders,
+  /** Advisories found elsewhere, such as in upstream release notes. */
+  extra: { advisories: Advisory[]; sources: SourceNote[] } = {
+    advisories: [],
+    sources: [],
+  },
 ): Promise<AdvisoryResult> {
   const osv = await osvFixedBetween(
     input.name,
@@ -325,8 +342,8 @@ export async function advisoriesForBump(
     input.target,
     providers,
   );
-  const sources = [...osv.notes];
-  const lists = [osv.advisories];
+  const sources = [...osv.notes, ...extra.sources];
+  const lists = [osv.advisories, extra.advisories];
   if (input.githubRepo) {
     const ghsa = await ghsaFixedBetween(
       input.githubRepo.owner,
@@ -417,4 +434,49 @@ export function applyRecipeContext(
     embedded,
     dependents,
   };
+}
+
+const CVE_ID = /^CVE-\d{4}-\d{4,}$/i;
+
+/** The CVE ID an advisory is known by, if it has one. */
+export function cveOf(advisory: Advisory): string | undefined {
+  return [advisory.id, ...advisory.aliases].find((id) => CVE_ID.test(id))
+    ?.toUpperCase();
+}
+
+/**
+ * CVE IDs to look up, interleaved across recipes so a recipe with dozens of
+ * advisories cannot use up the lookup limit before the others get any.
+ */
+export function idsToEnrich(results: AdvisoryResult[]): string[] {
+  const queues = results.map((result) =>
+    result.advisories.filter((a) =>
+      a.severity === undefined || a.cvss === undefined
+    )
+      .flatMap((a) => cveOf(a) ?? [])
+  );
+  const out: string[] = [];
+  for (let i = 0; queues.some((q) => i < q.length); i++) {
+    for (const queue of queues) if (i < queue.length) out.push(queue[i]);
+  }
+  return [...new Set(out)];
+}
+
+/** Fill in CVSS, severity (when a source gave none), publication date and
+ * the known-exploited flag from NVD and CISA. */
+export function applyEnrichment(
+  advisories: Advisory[],
+  enrichment: Enrichment,
+): void {
+  for (const advisory of advisories) {
+    const cve = cveOf(advisory);
+    if (!cve) continue;
+    const outcome = enrichment.outcomes.get(cve);
+    if (outcome?.score) {
+      advisory.cvss ??= outcome.score.score;
+      advisory.severity ??= outcome.score.severity;
+    }
+    if (outcome?.published) advisory.published ??= outcome.published;
+    if (enrichment.kev) advisory.knownExploited = enrichment.kev.has(cve);
+  }
 }

@@ -1,6 +1,7 @@
 import { assertEquals } from "./assert_test.ts";
 import {
   advisoriesForBump,
+  type Advisory,
   type AdvisoryProviders,
   type AdvisoryResult,
   applyRecipeContext,
@@ -451,4 +452,120 @@ Deno.test("without a recipe record nothing is filtered and nothing is embedded",
   assertEquals(result.advisories.map((a) => a.id), ["CVE-2026-4"]);
   assertEquals(result.alreadyPatched, []);
   assertEquals(result.embedded, false);
+});
+
+Deno.test("cveOf finds the CVE among an advisory's IDs", async () => {
+  const { cveOf } = await import("./advisories.ts");
+  assertEquals(
+    cveOf(advisory("GHSA-aaaa-bbbb-cccc", ["cve-2026-1001"])),
+    "CVE-2026-1001",
+  );
+  assertEquals(cveOf(advisory("GHSA-aaaa-bbbb-cccc")), undefined);
+});
+
+Deno.test("idsToEnrich interleaves recipes and skips advisories that already have a score", async () => {
+  const { idsToEnrich } = await import("./advisories.ts");
+  const scored = { ...advisory("CVE-2026-1099"), severity: "high", cvss: 7 };
+  const ids = idsToEnrich([
+    fixed("CVE-2026-1001", "CVE-2026-1002", "CVE-2026-1003"),
+    {
+      ...fixed("CVE-2026-2001"),
+      advisories: [advisory("CVE-2026-2001"), scored],
+    },
+    fixed("CVE-2026-3001", "CVE-2026-1001"),
+  ]);
+  assertEquals(ids, [
+    "CVE-2026-1001",
+    "CVE-2026-2001",
+    "CVE-2026-3001",
+    "CVE-2026-1002",
+    "CVE-2026-1003",
+  ]);
+});
+
+Deno.test("applyEnrichment adds CVSS and exploited status and keeps a severity a source gave", async () => {
+  const { applyEnrichment } = await import("./advisories.ts");
+  const list: Advisory[] = [
+    advisory("CVE-2026-1001"),
+    { ...advisory("CVE-2026-1002"), severity: "medium" },
+    advisory("CVE-2026-1003"),
+    advisory("GHSA-aaaa-bbbb-cccc"),
+  ];
+  applyEnrichment(list, {
+    outcomes: new Map([
+      ["CVE-2026-1001", {
+        known: true,
+        published: "2026-11-16T00:00:00",
+        score: { score: 8, severity: "high", version: "3.1" },
+      }],
+      ["CVE-2026-1002", {
+        known: true,
+        score: { score: 9.8, severity: "critical", version: "3.1" },
+      }],
+      ["CVE-2026-1003", { known: false }],
+    ]),
+    kev: new Set(["CVE-2026-1002"]),
+    skipped: [],
+    notes: [],
+  });
+  assertEquals(list[0].cvss, 8);
+  assertEquals(list[0].severity, "high");
+  assertEquals(list[0].published, "2026-11-16T00:00:00");
+  assertEquals(list[0].knownExploited, false);
+  assertEquals(list[1].severity, "medium");
+  assertEquals(list[1].cvss, 9.8);
+  assertEquals(list[1].knownExploited, true);
+  assertEquals(list[2].cvss, undefined);
+  assertEquals(list[3].cvss, undefined);
+  assertEquals(list[3].knownExploited, undefined);
+});
+
+Deno.test("applyEnrichment leaves knownExploited unset when the catalog could not be read", async () => {
+  const { applyEnrichment } = await import("./advisories.ts");
+  const list: Advisory[] = [advisory("CVE-2026-1001")];
+  applyEnrichment(list, {
+    outcomes: new Map(),
+    skipped: [],
+    notes: ["cisa-kev: down"],
+  });
+  assertEquals(list[0].knownExploited, undefined);
+});
+
+Deno.test("the same CVE from OSV and release notes merges, whichever names it first", () => {
+  const merged = mergeAdvisories([
+    [{
+      id: "GHSA-aaaa-bbbb-cccc",
+      aliases: [],
+      source: "notes",
+      fixedIn: "1.1",
+    }],
+    [{
+      id: "CVE-2026-1001",
+      aliases: ["GHSA-aaaa-bbbb-cccc"],
+      source: "osv",
+      severity: "high",
+    }],
+  ]);
+  assertEquals(merged.length, 1);
+  assertEquals(merged[0].fixedIn, "1.1");
+  assertEquals(merged[0].severity, "high");
+});
+
+Deno.test("advisories found in release notes make a bump fixed even when OSV knows nothing", async () => {
+  const result = await advisoriesForBump(
+    { name: "git", current: "2.53.0", target: "2.53.1" },
+    providers(fakeFetch({})),
+    {
+      advisories: [{
+        id: "CVE-2026-111760",
+        aliases: [],
+        source: "notes",
+        fixedIn: "2.53.1",
+      }],
+      sources: [{ source: "notes", ok: true, note: "1 ID in 1 file" }],
+    },
+  );
+  assertEquals(result.status, "fixed");
+  assertEquals(result.advisories.map((a) => a.id), ["CVE-2026-111760"]);
+  assertEquals(result.sources.some((s) => s.source === "notes"), true);
 });
