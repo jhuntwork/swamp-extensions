@@ -6,6 +6,7 @@ import {
 } from "jsr:@std/assert@1.0.19";
 import {
   checkCommit,
+  checkMessage,
   inflections,
   REPORT_VOICE,
   SUBJECT_VERBS,
@@ -65,6 +66,13 @@ Deno.test("a recipe-only change follows the recipe standard and anything else th
   );
   assertEquals(styleFor("merelinux"), "recipe");
   assertEquals(styleFor("merelinux", { paths: [] }), "recipe");
+  // A path that climbs out of recipes/ is not a recipe path.
+  assertEquals(
+    styleFor("merelinux", {
+      paths: ["recipes/../.github/workflows/build.yaml"],
+    }),
+    "general",
+  );
   assertEquals(
     styleFor("merelinux", { style: "general", paths: recipe }),
     "general",
@@ -380,4 +388,40 @@ Deno.test("composeDeliveryText refuses a refused message before any work, and on
     context,
   );
   assertEquals(written.length, 2);
+});
+
+Deno.test("composeDeliveryText does not judge issue references it cannot know about", async () => {
+  const { written, context } = recorder();
+  await model.methods.composeDeliveryText.execute(
+    model.methods.composeDeliveryText.arguments.parse({
+      subject: "Add a package",
+      rationale: "Fixes #42",
+      checkName: "validation",
+      checkDetail: "Covered.",
+      profile: "merelinux",
+      paths: ["recipes/x/recipe.kdl"],
+    }),
+    context,
+  );
+  assertEquals(written.length, 1);
+  assertEquals(written[0].data.commitMessage, "Add a package\n\nFixes #42");
+});
+
+Deno.test("checkMessage applies the message rules and leaves issue rules to checkCommit", () => {
+  const rules = rulesFor("merelinux", "recipe");
+  assertEquals(checkMessage("Add a package\n\nFixes #42", rules), []);
+  assertEquals(
+    mentions(
+      checkCommit({ message: "Add a package\n\nFixes #42" }, rules),
+      "closing reference",
+    ),
+    true,
+  );
+  assertEquals(
+    mentions(
+      checkMessage("Add a package\n\nAll tests pass.", rules),
+      "tests pass",
+    ),
+    true,
+  );
 });

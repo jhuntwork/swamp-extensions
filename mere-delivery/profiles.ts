@@ -112,6 +112,9 @@ function pathsStyle(
 ): CommitStyle | undefined {
   if (!paths || paths.length === 0) return undefined;
   const recipes = profile.recipePathPrefix !== "" &&
-    paths.every((path) => path.startsWith(profile.recipePathPrefix));
+    paths.every((path) =>
+      path.startsWith(profile.recipePathPrefix) &&
+      !path.split("/").includes("..")
+    );
   return recipes ? "recipe" : "general";
 }

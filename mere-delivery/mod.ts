@@ -2,6 +2,7 @@
 import { z } from "npm:zod@4.4.3";
 import {
   checkCommit,
+  checkMessage,
   composeDeliveryText,
   IssueActionSchema,
   parseRawCommit,
@@ -298,9 +299,11 @@ export const model = {
         const text = composeDeliveryText(args);
         if (args.profile) {
           // Refuse a message the later check would refuse, before any work is done.
+          // Only the rules that depend on the message alone apply here: the pull
+          // request, branch and issue are not known yet.
           const style = styleFor(args.profile, args);
-          const violations = checkCommit(
-            { message: text.commitMessage },
+          const violations = checkMessage(
+            text.commitMessage,
             rulesFor(args.profile, style),
           );
           if (violations.length > 0) {
