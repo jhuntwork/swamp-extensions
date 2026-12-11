@@ -3,36 +3,56 @@
 Commit and branch standards for the Mere repositories, and the single workflow
 that turns a finished change in a worktree into a verified pull request.
 
-## Profiles
+## Profiles and standards
 
 The rules live in `profiles.ts` as plain data, one profile per repository. To
 change a rule, edit the profile, bump the extension version, and publish; every
 delivery that names the profile follows the new rule.
 
-| Rule                                                        | `mere` (package manager)                   | `merelinux` (recipes)                      |
-| ----------------------------------------------------------- | ------------------------------------------ | ------------------------------------------ |
-| Subject length                                              | 80                                         | 69                                         |
-| PR description                                              | Exact commit body, including an empty body | Exact commit body, including an empty body |
-| Bare subject required                                       | None                                       | None                                       |
-| Trailers (`Co-authored-by`, ...)                            | Refused                                    | Refused                                    |
-| Status claims                                               | Refused                                    | Refused                                    |
-| Conventional-commit prefixes (`fix:`, `feat(scope)!:`, ...) | Refused                                    | Refused                                    |
-| Branch name                                                 | lowercase words joined by `-`              | lowercase, digits, `.`, `_`, `-`           |
+A change follows one of two standards. A change whose every path is under
+`recipes/` follows the recipe standard, which only `merelinux` has. Anything
+else follows the general standard. The delivery workflows choose from the
+changed paths. Pass `style` to choose explicitly; with neither, the profile's
+default applies (`merelinux`: recipe, `mere`: general).
 
-Both profiles also require the pull request title to equal the commit subject.
+| Rule                                                        | General                                          | Recipe (`merelinux`)                     |
+| ----------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------- |
+| Subject length                                              | 50                                               | 69                                       |
+| Subject wording                                             | Capitalised command (Add, Fix, Bump), no period  | Free; name the recipe by convention      |
+| Body line length                                            | 72, except URLs and code                         | 72, except URLs and code                 |
+| Reports of testing, digests, fingerprints, internal tools   | Refused                                          | Refused                                  |
+| Trailers (`Co-authored-by`, ...)                            | Refused                                          | Refused                                  |
+| Status claims                                               | Refused                                          | Refused                                  |
+| Conventional-commit prefixes (`fix:`, `feat(scope)!:`, ...) | Refused                                          | Refused                                  |
+
+The branch name must be lowercase words joined by `-` for `mere`, and lowercase
+letters, digits, `.`, `_` or `-` for `merelinux`. Both profiles require the pull
+request title to equal the commit subject.
 
 The delivery workflow derives the pull-request body from the commit message. The
 body must match exactly, including an empty body and Markdown formatting. Put
-rationale in the commit body when the change needs it; the pull request receives
-that same body automatically.
+the rationale in the commit body; the pull request receives that same body
+automatically.
 
-Validation status claims are refused in commit text because the pipeline reports
-execution evidence better. Trailers remain refused.
+The recipe standard keeps the values the `merelinux` history settled on. The
+general standard follows the usual rules for a commit message: a short command
+for a subject, a body that explains why and not what, wrapped at 72.
+[COMMIT_MESSAGES.md](COMMIT_MESSAGES.md) states the standard with examples.
 
-The values come from each repository's own history. Run against the last 286
-non-merge commits of `mere` and 400 of `merelinux`, the profiles flag one `mere`
-subject (104 characters) and four `merelinux` commits (three bumps that carry a
-body, one "Built and tested locally" line).
+## Write the message
+
+Call `describeStandards` for the standard that applies, with the limits that are
+in force and a worked example:
+
+```sh
+swamp model method run policy describeStandards --input profile=merelinux \
+  --input 'paths=["recipes/extra/expat/recipe.kdl"]'
+```
+
+A message that breaks the standard is refused with the reason and what to change.
+`composeDeliveryText` checks the message when it is given a `profile`, which
+means a workflow that composes its text first fails in seconds, before it builds
+or commits anything.
 
 ## Check a commit
 

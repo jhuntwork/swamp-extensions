@@ -25,11 +25,20 @@ inputs:
     title:
       type: string
       minLength: 1
-      description: Commit subject and pull-request title; the profile enforces exact equality.
+      description: >-
+        Commit subject and pull-request title; the profile enforces exact equality.
+        For a recipe change write "<recipe>: upgrade to <version>" or similar, at most 69
+        characters. For any other change write a capitalised command such as "Fix ..." or
+        "Bump ...", at most 50 characters. Run describeStandards for the full standard.
     rationale:
       type: string
       default: ""
-      description: Optional explanation of why the change matters. Keep validation evidence in checkDetail.
+      description: >-
+        The commit body, which is also the pull-request body. Explain why the change is
+        made and the choices behind it, and link the upstream release notes or advisories.
+        Wrap lines at 72 characters; Markdown is welcome. Leave out how the change was
+        tested, results, digests and what you tried: the pipeline and checkDetail record
+        those. A message that reports the work is refused before anything is committed.
     profile:
       type: string
       enum:
@@ -97,6 +106,8 @@ jobs:
             rationale: ${{ inputs.rationale }}
             checkName: ${{ inputs.checkName }}
             checkDetail: ${{ inputs.checkDetail }}
+            profile: ${{ inputs.profile }}
+            paths: ${{ inputs.allowedPaths }}
         dataOutputOverrides:
           - specName: deliveryText
             lifetime: workflow
@@ -158,6 +169,7 @@ jobs:
             title: ${{ data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.title }}
             branch: ${{ inputs.branch }}
             profile: ${{ inputs.profile }}
+            paths: ${{ inputs.allowedPaths }}
             prBody: ${{ data.latest("mere-delivery-policy-" + run.id, "prepared-body").attributes.body }}
             issue: ${{ inputs.issue }}
             issueAction: ${{ inputs.issueAction }}
@@ -278,6 +290,7 @@ jobs:
             expectedSubject: ${{ data.latest("mere-delivery-policy-" + run.id, "delivery-text").attributes.subject }}
             expectedAuthorEmail: ${{ inputs.expectedAuthorEmail }}
             profile: ${{ inputs.profile }}
+            paths: ${{ inputs.allowedPaths }}
             prBody: ${{ data.latest("mere-delivery-policy-" + run.id, "prepared-body").attributes.body }}
             issue: ${{ inputs.issue }}
             issueAction: ${{ inputs.issueAction }}
