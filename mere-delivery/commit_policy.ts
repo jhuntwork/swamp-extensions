@@ -15,7 +15,28 @@ export interface CommitRules {
   forbidConventionalPrefix: boolean;
   /** Regex the branch name must match; empty means no check. */
   branchPattern: string;
+  /**
+   * Longest body line in characters; 0 means no limit. A line is exempt when
+   * only a URL makes it long, and so are fenced code and indented code.
+   */
+  maxBodyLineLength: number;
+  /** Require a capitalised subject that leads with a command, not "Added" or "Fixes". */
+  requireImperativeSubject: boolean;
+  /**
+   * Refuse text that reports how a change was tested or what its author did,
+   * instead of why the change is made. The pipeline and the signed evidence
+   * record that, and a commit message is a permanent public record.
+   */
+  forbidReportVoice: boolean;
 }
+
+/**
+ * Which standard applies to a change. `recipe` is for changes that only touch
+ * package recipes, where the subject names the recipe; `general` is for
+ * everything else.
+ */
+export type CommitStyle = "general" | "recipe";
+export const COMMIT_STYLES: readonly CommitStyle[] = ["general", "recipe"];
 
 export const IssueActionSchema = z.enum(["reference", "fixes"]);
 export type IssueAction = z.infer<typeof IssueActionSchema>;
@@ -71,6 +92,107 @@ export const STATUS_CLAIMS: ReadonlyArray<{ label: string; pattern: RegExp }> =
         /\b(?:generated|written|authored|assisted)\s+(?:with|by)\s+(?:an?\s+)?(?:ai|claude|chatgpt|copilot|codex|kiro|gpt)\b|\u{1F916}/iu,
     },
   ];
+
+/** Verbs a subject should lead with, as commands. */
+export const SUBJECT_VERBS: readonly string[] = [
+  "add",
+  "allow",
+  "bump",
+  "change",
+  "clean",
+  "cut",
+  "document",
+  "drop",
+  "enable",
+  "fix",
+  "handle",
+  "improve",
+  "make",
+  "move",
+  "optimize",
+  "refactor",
+  "reformat",
+  "remove",
+  "rename",
+  "replace",
+  "require",
+  "revert",
+  "start",
+  "stop",
+  "support",
+  "update",
+  "use",
+];
+
+const DOUBLED_CONSONANT = new Set(["drop", "stop"]);
+const IRREGULAR_FORMS: Record<string, string[]> = {
+  make: ["made", "making"],
+  cut: ["cutting"],
+};
+
+/** The third-person, past and -ing forms of a verb: "adds", "added", "adding". */
+export function inflections(verb: string): string[] {
+  const forms = new Set<string>();
+  const stem = verb.endsWith("e") ? verb.slice(0, -1) : verb;
+  forms.add(/(?:s|x|ch|sh)$/.test(verb) ? `${verb}es` : `${verb}s`);
+  forms.add(
+    verb.endsWith("e")
+      ? `${verb}d`
+      : DOUBLED_CONSONANT.has(verb)
+      ? `${verb}${verb.at(-1)}ed`
+      : `${verb}ed`,
+  );
+  forms.add(
+    DOUBLED_CONSONANT.has(verb) ? `${verb}${verb.at(-1)}ing` : `${stem}ing`,
+  );
+  for (const form of IRREGULAR_FORMS[verb] ?? []) forms.add(form);
+  forms.delete(verb);
+  return [...forms];
+}
+
+const NON_IMPERATIVE = new Set(SUBJECT_VERBS.flatMap(inflections));
+
+/**
+ * Wording that reports what the author did or how a change was verified.
+ * That belongs in the pipeline and the signed evidence, while a commit
+ * message explains why the change is made. Each pattern is narrow so that
+ * explaining a decision still passes.
+ */
+export const REPORT_VOICE: ReadonlyArray<
+  { label: string; pattern: RegExp; advice: string }
+> = [
+  {
+    label: "a first-person account of testing or checking",
+    pattern:
+      /\b(?:I|we)\s+(?:(?:could|did|have|had|was|were)\s*(?:n['\u2019]?t|not)\s+(?:\w+\s+){0,2}(?:test|tested|reproduce|reproduced|verify|verified|check|checked|cross-check|cross-checked|build|built|confirm|confirmed|run|ran)\b|(?:tested|verified|reproduced|cross-checked|double-checked)\b|was\s+unable\s+to\s+(?:\w+\s+){0,2}(?:test|reproduce|verify|build)\b)/i,
+    advice:
+      "how a change was verified is recorded by the pipeline and the signed evidence, so keep the reasons and decisions",
+  },
+  {
+    label: "a note about what was not reproduced or cross-checked",
+    pattern:
+      /\b(?:could\s+not\s+be\s+(?:reproduced|verified)|not\s+(?:been\s+)?(?:reproduced|cross-checked))\b/i,
+    advice:
+      "leave out what was or was not tried and keep why the change is made",
+  },
+  {
+    label: "a content digest",
+    pattern: /\b[0-9a-f]{64}\b/i,
+    advice:
+      "digests live in the recipe and the signed evidence, so link to the upstream release instead",
+  },
+  {
+    label: "a key fingerprint",
+    pattern: /\b(?:[0-9a-f]{4}\s+){9}[0-9a-f]{4}\b/i,
+    advice: "signature checks belong to the pipeline, not the message",
+  },
+  {
+    label: "the name of an internal tool or workflow",
+    pattern:
+      /\b(?:prepareBump|scanAdvisories|scanLatest|setVersion|attested[- ]delivery|lifecycle[- ]evidence|recipe-candidate-validation)\b/i,
+    advice: "describe the change, not the tooling that produced it",
+  },
+];
 
 /**
  * `git log --format='%an <%ae>%n%B'` output: the author line, then the full
@@ -196,6 +318,29 @@ export function preparePullRequestBody(
   return prepared;
 }
 
+/**
+ * Body lines over the limit. `rest` is every line after the subject, so line
+ * numbers count from the subject as line 1. Fenced code, indented code and
+ * lines only a URL makes long are exempt.
+ */
+function longBodyLines(
+  rest: string[],
+  limit: number,
+): Array<{ line: number; length: number }> {
+  const long: Array<{ line: number; length: number }> = [];
+  let fenced = false;
+  rest.forEach((line, index) => {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      fenced = !fenced;
+      return;
+    }
+    if (fenced || /^(?: {4}|\t)/.test(line)) return;
+    const length = [...line.replace(/https?:\/\/\S+/g, "u")].length;
+    if (length > limit) long.push({ line: index + 2, length });
+  });
+  return long;
+}
+
 /** Every way a commit breaks the rules; empty means it conforms. */
 export function checkCommit(
   commit: CommitUnderCheck,
@@ -226,6 +371,20 @@ export function checkCommit(
       violations.push(`the subject does not match ${rules.subjectPattern}`);
     }
   }
+  if (rules.requireImperativeSubject && subject.trim() !== "") {
+    if (!/^\P{L}*\p{Lu}/u.test(subject)) {
+      violations.push(
+        "the subject starts with a lower-case letter; capitalise it and lead with a command such as Add, Fix or Bump",
+      );
+    } else {
+      const first = /^\P{L}*([\p{L}][\p{L}'-]*)/u.exec(subject)?.[1] ?? "";
+      if (NON_IMPERATIVE.has(first.toLowerCase())) {
+        violations.push(
+          `the subject starts with "${first}"; write it as a command (Add, Fix, Bump), not "Added", "Fixes" or "Fixing"`,
+        );
+      }
+    }
+  }
   const rest = lines.slice(1);
   const hasBody = rest.some((l) => l.trim() !== "");
   if (!rules.allowBody && hasBody) {
@@ -242,6 +401,18 @@ export function checkCommit(
   if (rules.allowBody && rest.length > 0 && rest[0].trim() !== "") {
     violations.push("the subject is not followed by a blank line");
   }
+  if (rules.maxBodyLineLength > 0) {
+    const long = longBodyLines(rest, rules.maxBodyLineLength);
+    if (long.length > 0) {
+      violations.push(
+        `the body has ${long.length} line(s) longer than ${rules.maxBodyLineLength} characters (line ${
+          long[0].line
+        } has ${
+          long[0].length
+        }); wrap the body at ${rules.maxBodyLineLength}, leaving URLs and code as they are`,
+      );
+    }
+  }
   if (rules.forbidTrailers && rest.some((l) => TRAILER.test(l))) {
     violations.push(
       "the message has a trailer (Co-authored-by, Signed-off-by, ...)",
@@ -253,6 +424,13 @@ export function checkCommit(
         violations.push(
           `the message contains ${claim.label}; the pipeline reports that`,
         );
+      }
+    }
+  }
+  if (rules.forbidReportVoice) {
+    for (const item of REPORT_VOICE) {
+      if (item.pattern.test(message)) {
+        violations.push(`the message contains ${item.label}; ${item.advice}`);
       }
     }
   }
