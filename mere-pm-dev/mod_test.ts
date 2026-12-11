@@ -3,6 +3,7 @@ import {
   assertRejects,
   assertThrows,
 } from "jsr:@std/assert@1.0.19";
+import { parse } from "jsr:@std/yaml@1.0.12";
 import {
   DEFAULT_ZIG_VERSION,
   DEV_PACKAGES,
@@ -548,4 +549,30 @@ Deno.test("only steps that failed themselves are named", () => {
     "run exe error_drops",
   );
   assertEquals(failedStep("+- run exe noisy stderr"), "run exe noisy");
+});
+
+Deno.test("packaged delivery workflow checks the message before any build, test or review", async () => {
+  const workflow = parse(
+    await Deno.readTextFile(new URL("./mere-change.yaml", import.meta.url)),
+  ) as {
+    inputs: { properties: Record<string, { description?: string }> };
+    jobs: {
+      steps: {
+        name: string;
+        dependsOn?: { step: string }[];
+        task: { methodName?: string; inputs?: Record<string, unknown> };
+      }[];
+    }[];
+  };
+  const route = workflow.jobs.flatMap((job) => job.steps);
+  assertEquals(route[0].name, "check-message");
+  assertEquals(route[0].task.methodName, "composeDeliveryText");
+  assertEquals(route[0].task.inputs?.profile, "mere");
+  assertEquals(route[0].task.inputs?.paths, "${{ inputs.allowedPaths }}");
+  const first = route.find((step) => step.name === "assert-branch")!;
+  assertEquals(first.dependsOn?.[0].step, "check-message");
+  const { title, rationale } = workflow.inputs.properties;
+  assertEquals(title.description?.includes("50"), true);
+  assertEquals(title.description?.includes("describeStandards"), true);
+  assertEquals(rationale.description?.includes("72"), true);
 });

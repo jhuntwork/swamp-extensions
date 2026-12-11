@@ -46,12 +46,22 @@ inputs:
       type: string
       default: ""
       maxLength: 65535
-      description: Optional explanation of why the proposal matters. Validation evidence belongs in the delivery check fields.
+      description: >-
+        The commit body, which is also the pull-request body: why the change is
+        made and the choices behind it, with links to upstream release notes,
+        advisories or issues. Wrap lines at 72 characters; Markdown is welcome.
+        Leave out how the change was tested, results, digests and what you tried,
+        because CI and the delivery check fields record those. A message that
+        reports the work is refused before anything is built or reviewed.
     title:
       type: string
       minLength: 1
       maxLength: 256
-      description: Pull-request title.
+      description: >-
+        Commit subject and pull-request title: a command with a capital letter
+        and no final period, at most 50 characters, leading with a verb such as
+        Add, Fix, Bump, Make, Cut or Document. Call describeStandards on
+        @jeremy/mere-delivery for the full standard.
     prModel:
       type: string
       minLength: 1
@@ -91,7 +101,25 @@ inputs:
 jobs:
   - name: validate-and-deliver
     steps:
+      - name: check-message
+        description: The commit message meets the standard, checked before any build, test or review is spent on it
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-delivery"
+          modelName: ${{ "mere-pm-message-" + run.id }}
+          methodName: composeDeliveryText
+          inputs:
+            subject: ${{ inputs.title }}
+            rationale: ${{ inputs.rationale }}
+            checkName: repository-validation
+            checkDetail: Checked before the change is validated and delivered.
+            profile: mere
+            paths: ${{ inputs.allowedPaths }}
       - name: assert-branch
+        dependsOn:
+          - step: check-message
+            condition:
+              type: succeeded
         task:
           type: assert
           expr: >-

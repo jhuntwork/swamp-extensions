@@ -71,3 +71,30 @@ Deno.test("retry workflow only stages, pushes and reports existing evidence", as
     ["confirm-ref"],
   );
 });
+
+Deno.test("the message is checked against the recipe standard before anything is committed or built", async () => {
+  const route = await steps("./recipe-attested-delivery.yaml");
+  const compose = route.find((step) => step.name === "compose")!;
+  assertEquals(compose.task.methodName, "composeDeliveryText");
+  assertEquals(compose.task.inputs?.profile, "merelinux");
+  assertEquals(compose.task.inputs?.paths, "${{ inputs.allowedPaths }}");
+  for (const name of ["commit-local", "validate-once"]) {
+    const step = route.find((candidate) => candidate.name === name)!;
+    assertEquals(step.dependsOn?.some((d) => d.step === "compose"), true, name);
+  }
+});
+
+Deno.test("the title and rationale inputs describe the standard", async () => {
+  const workflow = parse(
+    await Deno.readTextFile(
+      new URL("./recipe-attested-delivery.yaml", import.meta.url),
+    ),
+  ) as {
+    inputs: { properties: Record<string, { description?: string }> };
+  };
+  const { title, rationale } = workflow.inputs.properties;
+  assertEquals(title.description?.includes("describeStandards"), true);
+  assertEquals(title.description?.includes("69"), true);
+  assertEquals(rationale.description?.includes("72"), true);
+  assertEquals(rationale.description?.includes("signed evidence"), true);
+});
