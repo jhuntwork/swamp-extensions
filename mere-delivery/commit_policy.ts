@@ -341,14 +341,17 @@ function longBodyLines(
   return long;
 }
 
-/** Every way a commit breaks the rules; empty means it conforms. */
-export function checkCommit(
-  commit: CommitUnderCheck,
+/**
+ * Every way a message breaks the rules that depend on the message alone: its
+ * subject, its body, and the wording that reports the work. This needs no pull
+ * request, branch or issue, so it can run as soon as the text is composed.
+ */
+export function checkMessage(
+  rawMessage: string,
   rules: CommitRules,
-  expect: Expectations = {},
 ): string[] {
   const violations: string[] = [];
-  const message = commit.message.replace(/\r\n/g, "\n");
+  const message = rawMessage.replace(/\r\n/g, "\n");
   const lines = message.replace(/\n+$/, "").split("\n");
   const subject = lines[0] ?? "";
   if (subject.trim() === "") violations.push("the subject is empty");
@@ -434,6 +437,19 @@ export function checkCommit(
       }
     }
   }
+  return violations;
+}
+
+/** Every way a commit breaks the rules; empty means it conforms. */
+export function checkCommit(
+  commit: CommitUnderCheck,
+  rules: CommitRules,
+  expect: Expectations = {},
+): string[] {
+  const message = commit.message.replace(/\r\n/g, "\n");
+  const lines = message.replace(/\n+$/, "").split("\n");
+  const subject = lines[0] ?? "";
+  const violations = checkMessage(message, rules);
   if (commit.prBody !== undefined) {
     const expectedBody = commitBody(message);
     const actualBody = commit.prBody.replace(/\r\n/g, "\n");
