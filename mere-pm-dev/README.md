@@ -44,6 +44,7 @@ extension.
 | `test`         | `zig build test --summary all`                     | Run the full source-tree test suite.               |
 | `releaseBuild` | `zig build -Doptimize=ReleaseSmall -Dcpu=baseline` | Build a portable release candidate.                |
 | `smoke`        | `./zig-out/bin/mere describe`                      | Exercise the built CLI's machine-readable surface. |
+| `reviewPacket` | none                                               | Write a change's patch for a read-only reviewer.   |
 
 Each result retains exact argv, source path, exit code, bounded stdout/stderr,
 truncation state, duration, success state, and, for build methods, the expected
@@ -78,6 +79,31 @@ Results use distinct stable resource specs and matching instance identities:
 the payload under `.attributes`; they must not infer result type from invocation
 order.
 
+## Review packets
+
+A read-only reviewer can read and search files but cannot run `git diff`, and a
+large change does not fit in a prompt: the prompt reaches the agent as one
+command-line argument, which Linux caps at 128 KiB. `reviewPacket` runs no
+command. It writes a patch it is given to `.git/mere-review.patch` in the
+candidate, outside the working tree, so the patch cannot be staged or delivered
+and goes when the candidate does. It records a `review-packet` resource with the
+patch's path and size, the files it changes, and `outOfScope`: changed files
+that a delivery of `allowedPaths` would leave behind. An allowed path covers
+itself and everything below it.
+
+```sh
+swamp model method run mere-pm-validation reviewPacket \
+  --input sourcePath=/path/to/mere-worktree \
+  --input baseSha=<full base commit> \
+  --input patch="$(git -C /path/to/mere-worktree diff <full base commit>)" \
+  --input 'files=["src/main.zig"]' \
+  --input 'allowedPaths=["src/main.zig"]'
+```
+
+`@jeremy/mere-change` takes the patch from `@swamp/git`'s `worktree_diff`, which
+compares the base with the working tree and includes untracked files, and names
+the packet's patch path, size and out-of-scope files in the reviewer's prompt.
+
 ## Suggested release validation
 
 ```sh
@@ -102,9 +128,9 @@ This package distributes an explicit two-phase delivery path:
    supplied immutable `baseSha`, and stops. Implement the agreed scoped change
    in that isolated candidate.
 2. `@jeremy/mere-change` accepts that candidate, runs this model's format check,
-   full test, portable baseline build, and `describe` smoke profile, then runs
-   an independent read-only adversarial review through
-   `mere-adversarial-reviewer`. Implementation changes must receive a passing
+   full test, portable baseline build, and `describe` smoke profile, writes the
+   whole change as a review packet, then runs an independent read-only
+   adversarial review of it through `mere-adversarial-reviewer`. Implementation changes must receive a passing
    review before delivery; set `changeKind: version-release` only for a
    version-release change that is intentionally exempt. The workflow stages only
    `allowedPaths`, pushes a non-force branch, and creates and verifies a

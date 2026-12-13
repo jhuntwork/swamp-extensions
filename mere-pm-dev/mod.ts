@@ -1,5 +1,5 @@
 // ABOUTME: Bounded Swamp model for building and validating the Mere package-manager source tree.
-// ABOUTME: Runs fixed Zig argv inside a @jeremy/mere-shell namespace; it has no release acquisition, recipe, or publishing authority.
+// ABOUTME: Runs fixed Zig argv inside a @jeremy/mere-shell namespace and writes review patches; it has no release acquisition, recipe, or publishing authority.
 // deno-lint-ignore-file no-import-prefix
 import { z } from "npm:zod@4.4.3";
 
@@ -12,7 +12,15 @@ type ResourceName =
   | "build-result"
   | "test-result"
   | "baseline-build-result"
-  | "smoke-result";
+  | "smoke-result"
+  | "review-packet";
+
+/**
+ * Where `reviewPacket` writes the patch, relative to the candidate checkout:
+ * inside `.git`, so it is never part of the working tree, cannot be staged or
+ * delivered, and goes when the checkout does.
+ */
+export const REVIEW_PATCH_RELATIVE_PATH = ".git/mere-review.patch";
 
 /** Packages of the Mere project's own development profile. */
 export const DEV_PACKAGES = [
@@ -171,6 +179,30 @@ const TestResultSchema = CommandResultSchema.extend({
   failedSteps: z.array(z.string()).optional(),
   rerun: TestRunReportSchema.optional(),
   flakyTests: z.array(z.string()).optional(),
+});
+
+const ReviewPacketArgsSchema = SourcePathArgsSchema.extend({
+  baseSha: z.string().regex(/^[0-9a-fA-F]{40,64}$/).describe(
+    "Immutable base commit the patch was computed against.",
+  ),
+  patch: z.string().describe(
+    "The change as one patch: the base against the working tree, untracked files included, such as the raw output of @swamp/git worktree_diff.",
+  ),
+  files: z.array(z.string()).describe(
+    "Every path the patch changes, untracked files included.",
+  ),
+  allowedPaths: z.array(z.string().min(1)).min(1).describe(
+    "Paths the delivery may stage. A changed path outside them is reported as out of scope.",
+  ),
+});
+
+const ReviewPacketSchema = z.object({
+  sourcePath: z.string(),
+  baseSha: z.string(),
+  patchPath: z.string(),
+  bytes: z.number(),
+  files: z.array(z.string()),
+  outOfScope: z.array(z.string()),
 });
 
 const BuildResultSchema = CommandResultSchema.extend({
@@ -544,6 +576,55 @@ async function executeAndStore(
   }
 }
 
+/**
+ * The changed paths a delivery of `allowedPaths` would leave behind, sorted.
+ * An allowed path covers itself and, as git pathspecs do, everything below it.
+ */
+export function outOfScope(files: string[], allowedPaths: string[]): string[] {
+  const allowed = allowedPaths.map((p) => p.replace(/\/+$/, ""));
+  const covered = (file: string) =>
+    allowed.some((p) => file === p || file.startsWith(p + "/"));
+  return [...new Set(files.filter((file) => !covered(file)))].sort();
+}
+
+/**
+ * Write the patch where a read-only reviewer can read it, and record what a
+ * reviewer needs beside it. The reviewer cannot run git, and the patch can be
+ * larger than the 128 KiB a single command-line argument may be, so it is a
+ * file rather than part of the prompt.
+ */
+export async function writeReviewPacket(
+  args: z.infer<typeof ReviewPacketArgsSchema>,
+  context: Pick<ModelContext, "writeResource" | "logger">,
+) {
+  const gitDir = await Deno.stat(`${args.sourcePath}/.git`).catch(() => null);
+  if (!gitDir?.isDirectory) {
+    throw new Error(
+      `${args.sourcePath}/.git is not a directory; the candidate must be a clone, as @jeremy/mere-change-prepare makes`,
+    );
+  }
+  const patchPath = `${args.sourcePath}/${REVIEW_PATCH_RELATIVE_PATH}`;
+  const bytes = new TextEncoder().encode(args.patch);
+  await Deno.writeFile(patchPath, bytes);
+  const packet = {
+    sourcePath: args.sourcePath,
+    baseSha: args.baseSha,
+    patchPath,
+    bytes: bytes.length,
+    files: [...new Set(args.files)].sort(),
+    outOfScope: outOfScope(args.files, args.allowedPaths),
+  };
+  context.logger?.info(
+    "Wrote a {bytes}-byte review patch for {count} files to {patchPath}",
+    { bytes: packet.bytes, count: packet.files.length, patchPath },
+  );
+  return {
+    dataHandles: [
+      await context.writeResource("review-packet", "review-packet", packet),
+    ],
+  };
+}
+
 /** Log how a method's command ended, so the outcome is visible without reading the stored result. */
 function logCompletion(
   method: Method,
@@ -573,9 +654,9 @@ function logCompletion(
 /** Source-tree validation for the Mere package manager itself. */
 export const model = {
   type: "@jeremy/mere-pm-dev",
-  version: "2026.12.09.4",
+  version: "2026.12.13.1",
   description:
-    "Build and validate an explicit Mere package-manager source tree using fixed Zig commands run in a Mere shell namespace.",
+    "Build and validate an explicit Mere package-manager source tree using fixed Zig commands run in a Mere shell namespace, and prepare a change's patch for a read-only reviewer.",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
@@ -681,6 +762,14 @@ export const model = {
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
     },
+    {
+      toVersion: "2026.12.13.1",
+      description:
+        "Add the reviewPacket method and review-packet resource, which hand a read-only reviewer the change's patch as a file. Global arguments unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
   ],
   resources: {
     "fmt-result": {
@@ -711,6 +800,13 @@ export const model = {
     "smoke-result": {
       description: "Built Mere CLI describe smoke-test result",
       schema: CommandResultSchema,
+      lifetime: "infinite" as const,
+      garbageCollection: 20,
+    },
+    "review-packet": {
+      description:
+        "Where a change's patch was written for review, its size, the files it changes and those outside the allowed paths",
+      schema: ReviewPacketSchema,
       lifetime: "infinite" as const,
       garbageCollection: 20,
     },
@@ -760,6 +856,15 @@ export const model = {
         args: z.infer<typeof SourcePathArgsSchema>,
         context: ModelContext,
       ) => await executeAndStore("smoke", args.sourcePath, context),
+    },
+    reviewPacket: {
+      description:
+        "Write a change's patch to .git/mere-review.patch in the candidate, where a read-only reviewer can read it, and record its size, the files it changes and those outside the allowed paths. Runs no command.",
+      arguments: ReviewPacketArgsSchema,
+      execute: async (
+        args: z.infer<typeof ReviewPacketArgsSchema>,
+        context: ModelContext,
+      ) => await writeReviewPacket(args, context),
     },
   },
 };
