@@ -3,6 +3,9 @@ import { join } from "node:path";
 
 const ROOT = new URL("../", import.meta.url).pathname;
 
+/** Where the recipe lives in a delivery's worktree; a change to it is a recipe change. */
+const RECIPE = "recipes/x/recipe.kdl";
+
 async function swamp(dir: string, args: string[]) {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(Deno.env.toObject())) {
@@ -67,17 +70,36 @@ Deno.test("deliver-change refuses a message that breaks the profile before it co
     ]);
     assertEquals(created.code, 0, created.stderr);
 
-    const cases: Array<[string, string, string]> = [
-      ["merelinux", "Upgrade jq to 1.8.2\n\nAll tests pass.", "bump-jq"],
+    // A message that breaks the standard is refused when the text is composed,
+    // before any work. A branch name is only known to the later check.
+    const cases: Array<[string, string, string, string]> = [
+      [
+        "merelinux",
+        "Upgrade jq to 1.8.2\n\nAll tests pass.",
+        "bump-jq",
+        "compose-text",
+      ],
       [
         "mere",
         "Fix a leak\n\nThe buffer was not freed. All tests pass.",
         "fix-a-leak",
+        "compose-text",
       ],
-      ["mere", "Fix a leak\n\nCo-authored-by: A <a@example.org>", "fix-a-leak"],
-      ["mere", "Fix a leak", "Bad/Branch"],
+      [
+        "mere",
+        "Fix a leak\n\nCo-authored-by: A <a@example.org>",
+        "fix-a-leak",
+        "compose-text",
+      ],
+      [
+        "mere",
+        "Fix a leak\n\nI could not reproduce the crash with my test.",
+        "fix-a-leak",
+        "compose-text",
+      ],
+      ["mere", "Fix a leak", "Bad/Branch", "check-message"],
     ];
-    for (const [profile, message, branch] of cases) {
+    for (const [profile, message, branch, refusedBy] of cases) {
       const separator = message.indexOf("\n\n");
       const subject = separator < 0 ? message : message.slice(0, separator);
       const rationale = separator < 0 ? "" : message.slice(separator + 2);
@@ -94,11 +116,11 @@ Deno.test("deliver-change refuses a message that breaks the profile before it co
         steps: { name: string; status: string; error?: string }[];
       }[]).flatMap((j) => j.steps);
       const find = (name: string) => steps.find((s) => s.name === name);
-      assertEquals(find("check-message")?.status, "failed", message);
+      assertEquals(find(refusedBy)?.status, "failed", message);
       assertEquals(find("commit")?.status, "skipped", message);
       assertEquals(find("push")?.status, "skipped", message);
       assertEquals(
-        String(find("check-message")?.error).includes("commit standards"),
+        String(find(refusedBy)?.error).includes("commit standards"),
         true,
         message,
       );
@@ -125,18 +147,18 @@ async function fixture(dir: string, message: string, commitIt: boolean) {
   const work = join(dir, "work");
   await Deno.mkdir(remote);
   await sh(remote, "init", "-q", "--bare");
-  await Deno.mkdir(work);
+  await Deno.mkdir(join(work, "recipes", "x"), { recursive: true });
   await sh(work, "init", "-q", "-b", "main");
-  await Deno.writeTextFile(join(work, "recipe.kdl"), "version 1\n");
+  await Deno.writeTextFile(join(work, RECIPE), "version 1\n");
   await sh(work, "add", ".");
   await sh(work, "commit", "-q", "-m", "base");
   await sh(work, "remote", "add", "origin", remote);
   await sh(work, "push", "-q", "origin", "main");
   const base = await sh(work, "rev-parse", "HEAD");
   await sh(work, "checkout", "-q", "-b", "bump-x-2");
-  await Deno.writeTextFile(join(work, "recipe.kdl"), "version 2\n");
+  await Deno.writeTextFile(join(work, RECIPE), "version 2\n");
   if (commitIt) {
-    await sh(work, "add", "recipe.kdl");
+    await sh(work, "add", RECIPE);
     await sh(work, "commit", "-q", "-m", message);
   }
   return { remote, work, base, sh };
@@ -171,7 +193,7 @@ async function deliver(
     "--input",
     `baseSha=${base}`,
     "--input",
-    'allowedPaths:json=["recipe.kdl"]',
+    `allowedPaths:json=${JSON.stringify([RECIPE])}`,
     "--input",
     `title=${input.subject}`,
     "--input",
@@ -407,7 +429,7 @@ Deno.test("a branch with no change at all stops before the push instead of publi
     await repoWithExtensions(dir);
     const { remote, work, base, sh } = await fixture(dir, "x", false);
     // Undo the edit the fixture made: a clean tree sitting on the base commit.
-    await sh(work, "checkout", "--", "recipe.kdl");
+    await sh(work, "checkout", "--", RECIPE);
     const run = await deliver(dir, work, base, { subject: "x: upgrade to 2" });
     const find = (n: string) => stepsOf(run).find((s) => s.name === n);
     assertEquals(run.status, "failed");

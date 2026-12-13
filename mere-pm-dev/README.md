@@ -110,6 +110,12 @@ This package distributes an explicit two-phase delivery path:
    `allowedPaths`, pushes a non-force branch, and creates and verifies a
    same-repository pull request.
 
+`@jeremy/mere-change` checks the title and rationale against the general commit
+message standard before it formats, tests, builds or reviews anything, so a
+message that breaks the standard fails in seconds. `@jeremy/mere-delivery` holds
+the standard: see its `COMMIT_MESSAGES.md`, or call its `describeStandards`
+method.
+
 Before running `@jeremy/mere-change`, ensure the workspace has the dedicated
 reviewer behavior. If it does not exist, create it with `@mgreten/cli-agent` and
 configure an installed, authenticated provider:

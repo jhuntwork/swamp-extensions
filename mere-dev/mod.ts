@@ -18,8 +18,6 @@ const GITHUB_API =
   "https://api.github.com/repos/jhuntwork/mere/releases/latest";
 const DOWNLOAD_BASE = "https://github.com/jhuntwork/mere/releases/download";
 const CHECKSUMS_FILE = "SHA256SUMS";
-const CONFIG_URL = "https://pkgs.merelinux.org/config.kdl";
-const KEY_URL = "https://pkgs.merelinux.org/mere.pub";
 const MAX_OUTPUT_BYTES = 1024 * 1024; // 1MB
 
 /** Run one subprocess and bind it to the model cancellation signal. */
@@ -239,52 +237,50 @@ async function ensureBinary(
   return binaryPath;
 }
 
-/** Ensure the dedicated mere root is initialized with config and keys. */
+/**
+ * Ensure the dedicated mere root is initialized with config and keys.
+ * `mere store init` installs the authenticated official repository
+ * configuration and public key on a fresh root and preserves an existing
+ * custom setup, so it is the only source of either. Nothing is fetched here:
+ * a root that still lacks them after init is an error, not a reason to trust
+ * a download.
+ */
 async function ensureRoot(
   mereRoot: string,
   mereBinary: string,
   signal?: AbortSignal,
 ): Promise<void> {
   const mereDir = `${mereRoot}/mere`;
-  const storeDir = `${mereDir}/store`;
-  const configPath = `${mereDir}/config.kdl`;
-  const keysDir = `${mereDir}/keys`;
-  const keyPath = `${keysDir}/mere.pub`;
-
-  // Create store if missing
-  try {
-    await Deno.stat(storeDir);
-  } catch {
-    const output = await runCommand(mereBinary, {
-      args: ["--root", mereRoot, "store", "init"],
-    }, signal);
-    if (!output.success) {
-      const stderr = new TextDecoder().decode(output.stderr);
-      throw new Error(`mere store init failed: ${stderr}`);
+  const present = async (path: string) => {
+    try {
+      return (await Deno.stat(path)).isFile;
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return false;
+      throw error;
     }
+  };
+  const complete = async () =>
+    await present(`${mereDir}/config.kdl`) &&
+    await present(`${mereDir}/keys/mere.pub`);
+  let storeExists = true;
+  try {
+    await Deno.stat(`${mereDir}/store`);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    storeExists = false;
   }
-
-  // Ensure config
-  try {
-    await Deno.stat(configPath);
-  } catch {
-    const res = await fetch(CONFIG_URL);
-    if (res.ok) {
-      const text = await res.text();
-      await Deno.writeTextFile(configPath, text);
-    }
+  if (storeExists && await complete()) return;
+  const output = await runCommand(mereBinary, {
+    args: ["--root", mereRoot, "store", "init"],
+  }, signal);
+  if (!output.success) {
+    const stderr = new TextDecoder().decode(output.stderr);
+    throw new Error(`mere store init failed: ${stderr}`);
   }
-
-  // Ensure key
-  try {
-    await Deno.stat(keyPath);
-  } catch {
-    await Deno.mkdir(keysDir, { recursive: true });
-    const res = await fetch(KEY_URL);
-    if (res.ok) {
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      await Deno.writeFile(keyPath, bytes);
-    }
+  if (!await complete()) {
+    throw new Error(
+      `mere store init did not install config.kdl and keys/mere.pub under ${mereDir}`,
+    );
   }
 }
 

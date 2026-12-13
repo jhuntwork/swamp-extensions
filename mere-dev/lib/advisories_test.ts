@@ -1,11 +1,16 @@
 import { assertEquals } from "./assert_test.ts";
 import {
   advisoriesForBump,
+  type Advisory,
   type AdvisoryProviders,
+  type AdvisoryResult,
+  applyRecipeContext,
   canonicalId,
   ecosystemVersion,
   mergeAdvisories,
+  patchedCves,
   patchedVersions,
+  type RecipeContext,
 } from "./advisories.ts";
 
 type Vuln = { id: string; aliases?: string[]; summary?: string };
@@ -332,4 +337,359 @@ Deno.test("OSV results are read across pages with the page token", async () => {
     "CVE-2026-1",
     "CVE-2026-2",
   ]);
+});
+
+const recipe = (
+  name: string,
+  packages: string[],
+  depends: string[] = [],
+  sources: string[] = [],
+): RecipeContext => ({
+  name,
+  depends,
+  packages: packages.map((pkg) => ({ name: pkg })),
+  sources: sources.map((url) => ({ url })),
+});
+
+const advisory = (id: string, aliases: string[] = []) => ({
+  id,
+  aliases,
+  source: "osv" as const,
+});
+
+const fixed = (...ids: string[]): AdvisoryResult => ({
+  status: "fixed",
+  advisories: ids.map((id) => advisory(id)),
+  sources: [],
+  tracked: true,
+});
+
+Deno.test("patchedCves reads CVE IDs from source names and URLs, case-insensitively", () => {
+  assertEquals(
+    patchedCves([
+      { url: "CVE-2024-58251-netstat-sanitize.patch" },
+      { url: "https://example.org/fix-cve-2023-42366-awk.patch" },
+      { url: "CVE-2024-58251-again.patch" },
+      { url: "https://example.org/busybox-1.37.0.tar.bz2" },
+    ]),
+    ["CVE-2023-42366", "CVE-2024-58251"],
+  );
+});
+
+Deno.test("advisories the recipe already patches are reported apart and not counted", () => {
+  const busybox = recipe("busybox", ["busybox"], [], [
+    "https://busybox.net/busybox-1.37.0.tar.bz2",
+    "CVE-2024-58251-netstat-sanitize.patch",
+  ]);
+  const result = applyRecipeContext(
+    fixed("CVE-2024-58251", "CVE-2025-46394"),
+    busybox,
+    [busybox],
+  );
+  assertEquals(result.status, "fixed");
+  assertEquals(result.advisories.map((a) => a.id), ["CVE-2025-46394"]);
+  assertEquals(result.alreadyPatched, ["CVE-2024-58251"]);
+});
+
+Deno.test("when the recipe patches everything the bump fixes, nothing is left to fix", () => {
+  const busybox = recipe("busybox", ["busybox"], [], ["CVE-2024-58251.patch"]);
+  const result = applyRecipeContext(fixed("CVE-2024-58251"), busybox, [
+    busybox,
+  ]);
+  assertEquals(result.status, "none-known");
+  assertEquals(result.advisories, []);
+  assertEquals(result.alreadyPatched, ["CVE-2024-58251"]);
+});
+
+Deno.test("a patched CVE is matched through an advisory's aliases too", () => {
+  const library = recipe("lib", ["lib"], [], ["CVE-2026-1001-fix.patch"]);
+  const result = applyRecipeContext(
+    {
+      status: "fixed",
+      advisories: [advisory("GHSA-aaaa-bbbb-cccc", ["CVE-2026-1001"])],
+      sources: [],
+    },
+    library,
+    [library],
+  );
+  assertEquals(result.advisories, []);
+  assertEquals(result.alreadyPatched, ["GHSA-aaaa-bbbb-cccc"]);
+});
+
+Deno.test("a no-data result stays no-data", () => {
+  const result = applyRecipeContext(
+    { status: "no-data", advisories: [], sources: [] },
+    recipe("x", ["x"]),
+    [],
+  );
+  assertEquals(result.status, "no-data");
+});
+
+Deno.test("a recipe that ships only -dev packages is embedded, with its dependents", () => {
+  const expat = recipe("expat", ["expat-dev"]);
+  const recipes = [
+    expat,
+    recipe("dbus", ["dbus", "libdbus"], ["expat-dev", "llvm"]),
+    recipe("fontconfig", ["fontconfig"], ["expat-dev"]),
+    recipe("zlib", ["zlib"], ["llvm"]),
+  ];
+  const result = applyRecipeContext(fixed("CVE-2026-2"), expat, recipes);
+  assertEquals(result.embedded, true);
+  assertEquals(result.dependents, ["dbus", "fontconfig"]);
+});
+
+Deno.test("a recipe with a runtime package is not embedded", () => {
+  const pcre2 = recipe("pcre2", ["pcre2", "pcre2-dev"]);
+  const result = applyRecipeContext(fixed("CVE-2026-3"), pcre2, [
+    pcre2,
+    recipe("glib", ["glib"], ["pcre2-dev"]),
+  ]);
+  assertEquals(result.embedded, false);
+  assertEquals(result.dependents, []);
+});
+
+Deno.test("without a recipe record nothing is filtered and nothing is embedded", () => {
+  const result = applyRecipeContext(fixed("CVE-2026-4"), undefined, []);
+  assertEquals(result.advisories.map((a) => a.id), ["CVE-2026-4"]);
+  assertEquals(result.alreadyPatched, []);
+  assertEquals(result.embedded, false);
+});
+
+Deno.test("cveOf finds the CVE among an advisory's IDs", async () => {
+  const { cveOf } = await import("./advisories.ts");
+  assertEquals(
+    cveOf(advisory("GHSA-aaaa-bbbb-cccc", ["cve-2026-1001"])),
+    "CVE-2026-1001",
+  );
+  assertEquals(cveOf(advisory("GHSA-aaaa-bbbb-cccc")), undefined);
+});
+
+Deno.test("idsToEnrich interleaves recipes and skips advisories that already have a score", async () => {
+  const { idsToEnrich } = await import("./advisories.ts");
+  const scored = { ...advisory("CVE-2026-1099"), severity: "high", cvss: 7 };
+  const ids = idsToEnrich([
+    fixed("CVE-2026-1001", "CVE-2026-1002", "CVE-2026-1003"),
+    {
+      ...fixed("CVE-2026-2001"),
+      advisories: [advisory("CVE-2026-2001"), scored],
+    },
+    fixed("CVE-2026-3001", "CVE-2026-1001"),
+  ]);
+  assertEquals(ids, [
+    "CVE-2026-1001",
+    "CVE-2026-2001",
+    "CVE-2026-3001",
+    "CVE-2026-1002",
+    "CVE-2026-1003",
+  ]);
+});
+
+Deno.test("applyEnrichment adds CVSS and exploited status and keeps a severity a source gave", async () => {
+  const { applyEnrichment } = await import("./advisories.ts");
+  const list: Advisory[] = [
+    advisory("CVE-2026-1001"),
+    { ...advisory("CVE-2026-1002"), severity: "medium" },
+    advisory("CVE-2026-1003"),
+    advisory("GHSA-aaaa-bbbb-cccc"),
+  ];
+  applyEnrichment(list, {
+    outcomes: new Map([
+      ["CVE-2026-1001", {
+        known: true,
+        published: "2026-11-16T00:00:00",
+        score: { score: 8, severity: "high", version: "3.1" },
+      }],
+      ["CVE-2026-1002", {
+        known: true,
+        score: { score: 9.8, severity: "critical", version: "3.1" },
+      }],
+      ["CVE-2026-1003", { known: false }],
+    ]),
+    kev: new Set(["CVE-2026-1002"]),
+    skipped: [],
+    notes: [],
+  });
+  assertEquals(list[0].cvss, 8);
+  assertEquals(list[0].severity, "high");
+  assertEquals(list[0].published, "2026-11-16T00:00:00");
+  assertEquals(list[0].knownExploited, false);
+  assertEquals(list[1].severity, "medium");
+  assertEquals(list[1].cvss, 9.8);
+  assertEquals(list[1].knownExploited, true);
+  assertEquals(list[2].cvss, undefined);
+  assertEquals(list[3].cvss, undefined);
+  assertEquals(list[3].knownExploited, undefined);
+});
+
+Deno.test("applyEnrichment leaves knownExploited unset when the catalog could not be read", async () => {
+  const { applyEnrichment } = await import("./advisories.ts");
+  const list: Advisory[] = [advisory("CVE-2026-1001")];
+  applyEnrichment(list, {
+    outcomes: new Map(),
+    skipped: [],
+    notes: ["cisa-kev: down"],
+  });
+  assertEquals(list[0].knownExploited, undefined);
+});
+
+Deno.test("the same CVE from OSV and release notes merges, whichever names it first", () => {
+  const merged = mergeAdvisories([
+    [{
+      id: "GHSA-aaaa-bbbb-cccc",
+      aliases: [],
+      source: "notes",
+      fixedIn: "1.1",
+    }],
+    [{
+      id: "CVE-2026-1001",
+      aliases: ["GHSA-aaaa-bbbb-cccc"],
+      source: "osv",
+      severity: "high",
+    }],
+  ]);
+  assertEquals(merged.length, 1);
+  assertEquals(merged[0].fixedIn, "1.1");
+  assertEquals(merged[0].severity, "high");
+});
+
+Deno.test("advisories found in release notes make a bump fixed even when OSV knows nothing", async () => {
+  const result = await advisoriesForBump(
+    { name: "git", current: "2.53.0", target: "2.53.1" },
+    providers(fakeFetch({})),
+    {
+      advisories: [{
+        id: "CVE-2026-111760",
+        aliases: [],
+        source: "notes",
+        fixedIn: "2.53.1",
+      }],
+      sources: [{ source: "notes", ok: true, note: "1 ID in 1 file" }],
+    },
+  );
+  assertEquals(result.status, "fixed");
+  assertEquals(result.advisories.map((a) => a.id), ["CVE-2026-111760"]);
+  assertEquals(result.sources.some((s) => s.source === "notes"), true);
+});
+
+Deno.test("productMatches accepts the recipe's own product and its dash-extended names", async () => {
+  const { productMatches } = await import("./advisories.ts");
+  assertEquals(productMatches("openssh", ["openssh-client"]), true);
+  assertEquals(productMatches("gdk-pixbuf", ["gdk-pixbuf"]), true);
+  assertEquals(productMatches("gdk_pixbuf", ["gdk-pixbuf"]), true);
+  assertEquals(productMatches("Git", ["git"]), true);
+  assertEquals(productMatches("libssh2", ["nmap"]), false);
+  assertEquals(productMatches("pcre", ["pcre2"]), false);
+  assertEquals(productMatches("rsync", ["rsync", "something"]), true);
+});
+
+const notesAdvisory = (id: string): Advisory => ({
+  id,
+  aliases: [],
+  source: "notes",
+});
+
+const outcomeFor = (
+  entries: Record<
+    string,
+    {
+      products?: string[];
+      ranges?: {
+        lower?: string;
+        lowerInclusive?: boolean;
+        upper?: string;
+        upperInclusive?: boolean;
+      }[];
+    }
+  >,
+) => ({
+  outcomes: new Map(
+    Object.entries(entries).map(([id, e]) => [id, { known: true, ...e }]),
+  ),
+  skipped: [] as string[],
+  notes: [] as string[],
+});
+
+Deno.test("a notes advisory NVD lists against another product is set aside", async () => {
+  const { reviewNotesAdvisories } = await import("./advisories.ts");
+  const review = reviewNotesAdvisories(
+    [notesAdvisory("CVE-2026-55200"), notesAdvisory("CVE-2026-9001")],
+    outcomeFor({
+      "CVE-2026-55200": { products: ["libssh2"] },
+      "CVE-2026-9001": { products: ["nmap"] },
+    }),
+    { names: ["nmap"], current: "7.95" },
+  );
+  assertEquals(review.advisories.map((a) => a.id), ["CVE-2026-9001"]);
+  assertEquals(review.otherProducts, [{
+    id: "CVE-2026-55200",
+    product: "libssh2",
+  }]);
+});
+
+Deno.test("a notes advisory whose affected range excludes the current version is set aside", async () => {
+  const { reviewNotesAdvisories } = await import("./advisories.ts");
+  const review = reviewNotesAdvisories(
+    [notesAdvisory("CVE-2026-111760"), notesAdvisory("CVE-2026-120001")],
+    outcomeFor({
+      "CVE-2026-111760": {
+        products: ["git"],
+        ranges: [{
+          lower: "2.53.0",
+          lowerInclusive: true,
+          upper: "2.53.1",
+          upperInclusive: false,
+        }],
+      },
+      "CVE-2026-120001": {
+        products: ["git"],
+        ranges: [{
+          lower: "2.54.0",
+          lowerInclusive: true,
+          upper: "2.54.1",
+          upperInclusive: false,
+        }],
+      },
+    }),
+    { names: ["git"], current: "2.54.0" },
+  );
+  assertEquals(review.notAffected, ["CVE-2026-111760"]);
+  assertEquals(review.advisories.map((a) => a.id), ["CVE-2026-120001"]);
+});
+
+Deno.test("an advisory is kept when NVD cannot settle it", async () => {
+  const { reviewNotesAdvisories } = await import("./advisories.ts");
+  const review = reviewNotesAdvisories(
+    [
+      notesAdvisory("CVE-2026-8001"),
+      notesAdvisory("CVE-2026-8002"),
+      notesAdvisory("GHSA-aaaa-bbbb-cccc"),
+      { ...advisory("CVE-2026-8003"), source: "osv" as const },
+    ],
+    {
+      outcomes: new Map([
+        ["CVE-2026-8001", { known: false }],
+        ["CVE-2026-8002", { known: true }],
+        ["CVE-2026-8003", { known: true, products: ["unrelated"] }],
+      ]),
+      skipped: [],
+      notes: [],
+    },
+    { names: ["thing"], current: "1.0" },
+  );
+  assertEquals(review.advisories.length, 4);
+  assertEquals(review.otherProducts, []);
+  assertEquals(review.notAffected, []);
+});
+
+Deno.test("idsToEnrich looks up the advisories that need review before the others", async () => {
+  const { idsToEnrich } = await import("./advisories.ts");
+  const ids = idsToEnrich([
+    fixed("CVE-2026-1001", "CVE-2026-1002"),
+    {
+      status: "fixed",
+      advisories: [notesAdvisory("CVE-2026-2001")],
+      sources: [],
+    },
+  ]);
+  assertEquals(ids, ["CVE-2026-2001", "CVE-2026-1001", "CVE-2026-1002"]);
 });

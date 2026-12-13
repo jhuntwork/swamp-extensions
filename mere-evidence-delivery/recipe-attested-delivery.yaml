@@ -11,8 +11,24 @@ inputs:
     branch: { type: string, pattern: "^[a-z0-9][a-z0-9._-]*$" }
     baseSha: { type: string, pattern: "^[0-9a-f]{40}$" }
     allowedPaths: { type: array, minItems: 1, items: { type: string } }
-    title: { type: string, minLength: 1 }
-    rationale: { type: string, default: "" }
+    title:
+      type: string
+      minLength: 1
+      description: >-
+        Commit subject and pull-request title for a recipe change: name the recipe
+        and say what changes, for example "expat: upgrade to 2.11.0". At most 69
+        characters. Call describeStandards on @jeremy/mere-delivery for the full
+        standard.
+    rationale:
+      type: string
+      default: ""
+      description: >-
+        The commit body, which is also the pull-request body: why the change is
+        made and the choices behind it, with links to the upstream release notes
+        or advisories. Wrap lines at 72 characters; Markdown is welcome. Leave
+        out how the change was tested, results, digests and what you tried,
+        because the signed evidence and CI record those. A message that reports
+        the work is refused here, before anything is committed or built.
     mereBinaryPath: { type: string }
     cosignBinary: { type: string }
     signerBinding: { type: string }
@@ -87,6 +103,8 @@ jobs:
             rationale: ${{ inputs.rationale }}
             checkName: recipe-lifecycle-evidence
             checkDetail: Recorded in the signed lifecycle statement for the PR tree.
+            profile: merelinux
+            paths: ${{ inputs.allowedPaths }}
       - name: commit-local
         dependsOn:
           - step: compose

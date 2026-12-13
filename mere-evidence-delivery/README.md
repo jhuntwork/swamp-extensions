@@ -27,6 +27,12 @@ pushes the detached evidence ref, and opens the PR only after confirming the
 local head and branch still match. Evidence publication is a non-force Git push
 to Mere Linux. The normal PR-open checks pick up the published evidence.
 
+The title and rationale are checked against the recipe commit message
+standard first, right after the scope checks. A message that reports the work
+instead of explaining why, or breaks the length and wrapping rules, fails in
+seconds and not after the build. `@jeremy/mere-delivery` holds the standard:
+see its `COMMIT_MESSAGES.md`, or call its `describeStandards` method.
+
 ## Publish or retry evidence for an open PR
 
 Run the approved `@jeremy/mere-dev/recipe-candidate-validation` workflow on a

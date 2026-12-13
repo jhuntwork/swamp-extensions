@@ -79,7 +79,7 @@ Deno.test("composeDeliveryText records evidence separately from commit and PR te
 });
 
 Deno.test("model records the current issue-action contract", () => {
-  assertEquals(model.version, "2026.12.06.1");
+  assertEquals(model.version, "2026.12.11.1");
   assertEquals("preparePullRequestBody" in model.methods, true);
   assertEquals("composeDeliveryText" in model.methods, true);
 });
@@ -110,7 +110,7 @@ Deno.test("violations are recorded first and then thrown", async () => {
         context,
       ),
     Error,
-    "commit standards (merelinux)",
+    "commit standards (merelinux",
   );
   assertEquals(written[0].data.ok, false);
 });

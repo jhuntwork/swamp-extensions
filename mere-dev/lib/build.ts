@@ -19,6 +19,22 @@ export function diagnose(
 }
 
 /**
+ * The fingerprint `mere dev key fingerprint` prints. The output is
+ * `fingerprint: <64 lowercase hex>`; the specification does not fix the
+ * format, so test/mere-contract in jhuntwork/merelinux pins it for each Mere
+ * release and this is the only parser.
+ */
+export function parseFingerprint(output: string): string {
+  const match = /^\s*fingerprint:\s*([0-9a-f]{64})\s*$/.exec(output);
+  if (!match) {
+    throw new Error(
+      `Unexpected mere dev key fingerprint output: ${output.slice(0, 120)}`,
+    );
+  }
+  return match[1];
+}
+
+/**
  * The directory mere exports a build to: `<name>-<version>-<release>-<arch>`,
  * where mere's own arch is the recipe's `arch` (a list, `any`, or absent, which
  * mere spells `unknown`). Matching the tuple prefix avoids guessing it.
@@ -233,11 +249,7 @@ export async function prepareSigningKey(
         }`,
       );
     }
-    const fingerprint = fingerprintResult.stdout.match(/[0-9a-f]{64}/i)?.[0]
-      ?.toLowerCase();
-    if (!fingerprint) {
-      throw new Error("mere returned no development key fingerprint");
-    }
+    const fingerprint = parseFingerprint(fingerprintResult.stdout);
     complete = true;
     return { keyPath, home, fingerprint };
   } finally {

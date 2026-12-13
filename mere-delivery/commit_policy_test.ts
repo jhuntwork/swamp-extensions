@@ -56,7 +56,7 @@ Deno.test("mere: explaining a test is not a status claim", () => {
   assertEquals(
     v(
       "mere",
-      "Fix a leak\n\nAdd a test that fails if the buffer is not freed, so the leak cannot return.",
+      "Fix a leak\n\nAdd a test that fails if the buffer is not freed, so the leak\ncannot return.",
     ),
     [],
   );
@@ -82,7 +82,6 @@ Deno.test("mere: conventional-commit prefixes are refused", () => {
 
 Deno.test("mere: plain subjects that start with a type word are accepted", () => {
   assertEquals(v("mere", "Fix the store lock held during admission"), []);
-  assertEquals(v("mere", "Fixes the store lock held during admission"), []);
   assertEquals(v("mere", "Feature flags stay off by default"), []);
 });
 
@@ -118,7 +117,10 @@ Deno.test("title, branch and subject length are checked per profile", () => {
     v("merelinux", long).some((x) => x.includes("limit is 69")),
     true,
   );
-  assertEquals(v("mere", long), []);
+  assertEquals(
+    v("mere", long).some((x) => x.includes("limit is 50")),
+    true,
+  );
   assertEquals(
     v("mere", "Fix a leak", { title: "Other", branch: "Bad/Branch" }).length,
     2,

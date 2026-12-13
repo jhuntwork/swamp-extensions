@@ -1,3 +1,4 @@
+import { affectsVersion, type Enrichment } from "./nvd.ts";
 import { compareVersions } from "./versions.ts";
 
 /** One security advisory that applies to the current version of a recipe. */
@@ -5,11 +6,17 @@ export interface Advisory {
   /** CVE ID when one exists, otherwise the database's own ID. */
   id: string;
   aliases: string[];
-  source: "osv" | "ghsa";
+  source: "osv" | "ghsa" | "notes";
   severity?: string;
   summary?: string;
   /** Version that fixes it, when the source states one. */
   fixedIn?: string;
+  /** CVSS base score from NVD. */
+  cvss?: number;
+  /** True when CISA's catalog lists the CVE as exploited in the wild. */
+  knownExploited?: boolean;
+  /** When NVD published the CVE. */
+  published?: string;
 }
 
 export interface SourceNote {
@@ -22,6 +29,15 @@ export interface AdvisoryResult {
   status: "fixed" | "none-known" | "no-data";
   advisories: Advisory[];
   sources: SourceNote[];
+  /** Whether a source knows the package at all, so an empty list can mean none-known. */
+  tracked?: boolean;
+}
+
+/** The status when nothing is left to fix: none-known if a source tracks the package. */
+export function statusWithoutAdvisories(
+  result: AdvisoryResult,
+): AdvisoryResult["status"] {
+  return result.tracked ? "none-known" : "no-data";
 }
 
 export interface AdvisoryProviders {
@@ -292,7 +308,9 @@ export function mergeAdvisories(lists: Advisory[][]): Advisory[] {
   const byId = new Map<string, Advisory>();
   for (const advisory of lists.flat()) {
     const known = byId.get(advisory.id) ??
-      [...byId.values()].find((a) => a.aliases.includes(advisory.id));
+      [...byId.values()].find((a) =>
+        a.aliases.includes(advisory.id) || advisory.aliases.includes(a.id)
+      );
     if (!known) {
       byId.set(advisory.id, { ...advisory, aliases: [...advisory.aliases] });
       continue;
@@ -300,6 +318,9 @@ export function mergeAdvisories(lists: Advisory[][]): Advisory[] {
     known.severity ??= advisory.severity;
     known.summary ??= advisory.summary;
     known.fixedIn ??= advisory.fixedIn;
+    known.cvss ??= advisory.cvss;
+    known.knownExploited ??= advisory.knownExploited;
+    known.published ??= advisory.published;
     for (const alias of [advisory.id, ...advisory.aliases]) {
       if (alias !== known.id && !known.aliases.includes(alias)) {
         known.aliases.push(alias);
@@ -318,6 +339,11 @@ export async function advisoriesForBump(
     githubRepo?: { owner: string; repo: string };
   },
   providers: AdvisoryProviders,
+  /** Advisories found elsewhere, such as in upstream release notes. */
+  extra: { advisories: Advisory[]; sources: SourceNote[] } = {
+    advisories: [],
+    sources: [],
+  },
 ): Promise<AdvisoryResult> {
   const osv = await osvFixedBetween(
     input.name,
@@ -325,8 +351,8 @@ export async function advisoriesForBump(
     input.target,
     providers,
   );
-  const sources = [...osv.notes];
-  const lists = [osv.advisories];
+  const sources = [...osv.notes, ...extra.sources];
+  const lists = [osv.advisories, extra.advisories];
   if (input.githubRepo) {
     const ghsa = await ghsaFixedBetween(
       input.githubRepo.owner,
@@ -344,5 +370,189 @@ export async function advisoriesForBump(
     : osv.tracked
     ? "none-known"
     : "no-data";
-  return { status, advisories, sources };
+  return { status, advisories, sources, tracked: osv.tracked };
+}
+
+/** What the scan reads from one recipe record. */
+export interface RecipeContext {
+  name: string;
+  depends: string[];
+  packages: { name: string }[];
+  sources: { url: string }[];
+}
+
+/** An advisory result put in the context of the recipe it concerns. */
+export interface ContextualResult extends AdvisoryResult {
+  /** Advisories the bump fixes but the recipe already patches by CVE ID. */
+  alreadyPatched: string[];
+  /** The recipe ships only development packages, so consumers embed it. */
+  embedded: boolean;
+  /** Recipes that must be rebuilt for an embedded fix to reach users. */
+  dependents: string[];
+}
+
+/** CVE IDs named in a recipe's source file names or URLs, upper-cased. */
+export function patchedCves(sources: { url: string }[]): string[] {
+  const found = new Set<string>();
+  for (const source of sources) {
+    for (const match of source.url.matchAll(/CVE-\d{4}-\d{4,}/gi)) {
+      found.add(match[0].toUpperCase());
+    }
+  }
+  return [...found].sort();
+}
+
+/**
+ * Remove advisories the recipe already patches, and say when a fix cannot
+ * reach users without rebuilding other recipes. A recipe that builds only
+ * `-dev` packages, as expat and libevent do, is linked into its consumers at
+ * their build time: there is no runtime package to update.
+ */
+export function applyRecipeContext(
+  result: AdvisoryResult,
+  recipe: RecipeContext | undefined,
+  recipes: RecipeContext[],
+): ContextualResult {
+  const patched = new Set(recipe ? patchedCves(recipe.sources) : []);
+  const alreadyPatched: string[] = [];
+  const advisories = result.advisories.filter((advisory) => {
+    const names = [advisory.id, ...advisory.aliases].map((id) =>
+      id.toUpperCase()
+    );
+    if (!names.some((id) => patched.has(id))) return true;
+    alreadyPatched.push(advisory.id);
+    return false;
+  });
+  const status = advisories.length === 0 && result.status === "fixed"
+    ? statusWithoutAdvisories(result)
+    : result.status;
+  const embedded = recipe !== undefined && recipe.packages.length > 0 &&
+    recipe.packages.every((pkg) => pkg.name.endsWith("-dev"));
+  const provided = new Set(recipe?.packages.map((pkg) => pkg.name) ?? []);
+  const dependents = embedded
+    ? recipes.filter((other) =>
+      other.name !== recipe.name &&
+      other.depends.some((dependency) => provided.has(dependency))
+    ).map((other) => other.name).sort()
+    : [];
+  return {
+    status,
+    advisories,
+    sources: result.sources,
+    tracked: result.tracked,
+    alreadyPatched: alreadyPatched.sort(),
+    embedded,
+    dependents,
+  };
+}
+
+const CVE_ID = /^CVE-\d{4}-\d{4,}$/i;
+
+/** The CVE ID an advisory is known by, if it has one. */
+export function cveOf(advisory: Advisory): string | undefined {
+  return [advisory.id, ...advisory.aliases].find((id) => CVE_ID.test(id))
+    ?.toUpperCase();
+}
+
+/**
+ * CVE IDs to look up, interleaved across recipes so a recipe with dozens of
+ * advisories cannot use up the lookup limit before the others get any.
+ */
+export function idsToEnrich(results: AdvisoryResult[]): string[] {
+  const needing = (result: AdvisoryResult) =>
+    result.advisories.filter((a) =>
+      a.severity === undefined || a.cvss === undefined
+    );
+  // Advisories found only in release notes come first: NVD's product and
+  // version data is what decides whether they apply.
+  const queue = (result: AdvisoryResult, notesOnly: boolean) =>
+    needing(result).filter((a) => (a.source === "notes") === notesOnly)
+      .flatMap((a) => cveOf(a) ?? []);
+  const out: string[] = [];
+  for (const notesOnly of [true, false]) {
+    const queues = results.map((result) => queue(result, notesOnly));
+    for (let i = 0; queues.some((q) => i < q.length); i++) {
+      for (const q of queues) if (i < q.length) out.push(q[i]);
+    }
+  }
+  return [...new Set(out)];
+}
+
+/** Fill in CVSS, severity (when a source gave none), publication date and
+ * the known-exploited flag from NVD and CISA. */
+export function applyEnrichment(
+  advisories: Advisory[],
+  enrichment: Enrichment,
+): void {
+  for (const advisory of advisories) {
+    const cve = cveOf(advisory);
+    if (!cve) continue;
+    const outcome = enrichment.outcomes.get(cve);
+    if (outcome?.score) {
+      advisory.cvss ??= outcome.score.score;
+      advisory.severity ??= outcome.score.severity;
+    }
+    if (outcome?.published) advisory.published ??= outcome.published;
+    if (enrichment.kev) advisory.knownExploited = enrichment.kev.has(cve);
+  }
+}
+
+/** Whether NVD's product name is this recipe: equal, or one extends the other with a dash. */
+export function productMatches(product: string, names: string[]): boolean {
+  const flat = (text: string) => text.toLowerCase().replace(/[-_.]/g, "");
+  return names.some((name) => {
+    const n = name.toLowerCase();
+    const p = product.toLowerCase();
+    return n === p || flat(n) === flat(p) || n.startsWith(p + "-") ||
+      p.startsWith(n + "-");
+  });
+}
+
+export interface NotesReview {
+  advisories: Advisory[];
+  /** Named in the notes, but NVD says the current version is not affected. */
+  notAffected: string[];
+  /** Named in the notes, but NVD lists them against another product. */
+  otherProducts: { id: string; product: string }[];
+}
+
+/**
+ * Drop advisories that came only from release notes when NVD shows they do
+ * not apply: they concern another product, such as a library the project
+ * bundles, or the current version is outside the affected ranges. Advisories
+ * from OSV and GitHub are untouched, since those are keyed by package and
+ * version already, and an advisory NVD has no usable data on stays listed.
+ */
+export function reviewNotesAdvisories(
+  advisories: Advisory[],
+  enrichment: Enrichment,
+  recipe: { names: string[]; current: string },
+): NotesReview {
+  const kept: Advisory[] = [];
+  const notAffected: string[] = [];
+  const otherProducts: { id: string; product: string }[] = [];
+  for (const advisory of advisories) {
+    const cve = cveOf(advisory);
+    const outcome = cve ? enrichment.outcomes.get(cve) : undefined;
+    if (advisory.source !== "notes" || !outcome?.known) {
+      kept.push(advisory);
+      continue;
+    }
+    const products = outcome.products ?? [];
+    if (
+      products.length > 0 &&
+      !products.some((product) => productMatches(product, recipe.names))
+    ) {
+      otherProducts.push({ id: advisory.id, product: products[0] });
+    } else if (affectsVersion(outcome.ranges, recipe.current) === false) {
+      notAffected.push(advisory.id);
+    } else {
+      kept.push(advisory);
+    }
+  }
+  return {
+    advisories: kept,
+    notAffected: notAffected.sort(),
+    otherProducts: otherProducts.sort((a, b) => a.id.localeCompare(b.id)),
+  };
 }

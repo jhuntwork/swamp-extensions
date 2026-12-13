@@ -45,6 +45,26 @@ tracking definition cannot run until a release has been approved.
   only. Only if both succeed does it write `approved` with the version and the
   digest of each architecture's binary. The worktree is removed either way.
 
+## Example report
+
+`swamp behavior run mere-pins check --json` writes a `report` like this:
+
+```json
+{
+  "latest": "0.27.0",
+  "approved": "0.27.0",
+  "behind": false,
+  "behaviors": [
+    { "name": "merelinux-recipe-validation", "lastUsed": "0.27.0" },
+    { "name": "mere-shell-pm", "lastUsed": "0.23.2" }
+  ],
+  "checkedAt": "2026-12-09T14:11:41.261Z"
+}
+```
+
+Here the tracking behavior already runs the approved release, and the
+development shell `mere-shell-pm`, a tool pin, still runs 0.23.2.
+
 ## Global arguments
 
 | Name                 | Default                       | Meaning                                          |
