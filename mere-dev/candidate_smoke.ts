@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "npm:zod@4.1.12";
 import { parseFingerprint } from "./lib/build.ts";
 import { runCommand } from "./lib/runner.ts";
+import { parseRecipe } from "./lib/kdl.ts";
 
 const absolute = z.string().startsWith("/");
 const sha = z.string().regex(/^[0-9a-f]{64}$/);
@@ -62,6 +63,18 @@ const planArgs = z.object({
       z.object({ fileName: z.string(), package: packageName, sha256: sha }),
     ),
   }),
+});
+const preflightArgs = z.object({
+  checkoutPath: absolute,
+  recipe: recipeName,
+  legacyPackages: z.array(packageName),
+  legacyArgv: z.array(z.string().min(1)),
+});
+const smokePreflight = z.object({
+  recipe: recipeName,
+  mode: z.enum(["declared", "legacy"]),
+  legacyPackages: z.array(packageName),
+  legacyArgv: z.array(z.string().min(1)),
 });
 
 type Context = {
@@ -516,6 +529,13 @@ export const extension = {
       lifetime: "7d",
       garbageCollection: 5,
     },
+    installedSmokePreflight: {
+      description:
+        "Smoke coverage checked before an expensive recipe build starts",
+      schema: smokePreflight,
+      lifetime: "7d",
+      garbageCollection: 5,
+    },
     candidateSmoke: {
       description: "Candidate QEMU smoke outcome and local evidence paths",
       schema: z.object({
@@ -559,6 +579,68 @@ export const extension = {
             ),
           ],
         };
+      },
+    },
+    preflightInstalledSmoke: {
+      description:
+        "Check smoke coverage before a recipe build: accept a recipe-local smoke.json, or require a meaningful legacy command and one output package.",
+      arguments: preflightArgs,
+      execute: async (
+        args: z.infer<typeof preflightArgs>,
+        context: Context,
+      ) => {
+        const recipeDir = join(args.checkoutPath, "recipes", args.recipe);
+        const recipeFile = join(recipeDir, "recipe.kdl");
+        const parsed = parseRecipe(
+          await Deno.readTextFile(recipeFile),
+          `recipes/${args.recipe}/recipe.kdl`,
+        );
+        let declared = false;
+        try {
+          const entry = await Deno.lstat(join(recipeDir, "smoke.json"));
+          if (!entry.isFile) {
+            throw new Error("smoke.json must be a regular file");
+          }
+          declared = true;
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        }
+        if (!declared) {
+          if (!args.legacyPackages.length || !args.legacyArgv.length) {
+            throw new Error(
+              "No smoke.json declared; supply smokePackages and a meaningful smokeArgv before the build",
+            );
+          }
+          if (
+            ["true", ":", "echo", "test", "["].includes(
+              basename(args.legacyArgv[0]),
+            )
+          ) {
+            throw new Error(
+              "No smoke.json declared; smokeArgv must be a meaningful package check",
+            );
+          }
+          const outputs = new Set(parsed.packages.map((pkg) => pkg.name));
+          if (!args.legacyPackages.some((pkg) => outputs.has(pkg))) {
+            throw new Error(
+              `Legacy smoke packages must include an output of ${args.recipe}: ${
+                [...outputs].join(", ")
+              }`,
+            );
+          }
+        }
+        const mode = declared ? "declared" : "legacy";
+        const handle = await context.writeResource(
+          "installedSmokePreflight",
+          "installed-smoke-preflight",
+          {
+            recipe: args.recipe,
+            mode,
+            legacyPackages: args.legacyPackages,
+            legacyArgv: args.legacyArgv,
+          },
+        );
+        return { dataHandles: [handle] };
       },
     },
     planInstalledSmoke: {

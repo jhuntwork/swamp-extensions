@@ -139,6 +139,91 @@ Deno.test("a resolution that uses a public sibling of this build is rejected", (
 });
 
 const methods = extension.methods[0];
+
+async function smokePreflightTree(declared: boolean): Promise<string> {
+  const dir = await Deno.makeTempDir({ prefix: "mere-smoke-preflight-" });
+  const recipeDir = join(dir, "recipes", "core", "inih");
+  await Deno.mkdir(recipeDir, { recursive: true });
+  await Deno.writeTextFile(
+    join(recipeDir, "recipe.kdl"),
+    await Deno.readTextFile(
+      new URL(
+        "./testdata/merelinux/recipes/core/inih/recipe.kdl",
+        import.meta.url,
+      ),
+    ),
+  );
+  if (declared) await Deno.writeTextFile(join(recipeDir, "smoke.json"), "{}");
+  return dir;
+}
+
+Deno.test("installed smoke preflight rejects missing legacy coverage before a build", async () => {
+  const dir = await smokePreflightTree(false);
+  const args = {
+    checkoutPath: dir,
+    recipe: "core/inih",
+    legacyPackages: [],
+    legacyArgv: [],
+  };
+  const context = {
+    writeResource: (_spec: string, _name: string, value: unknown) =>
+      Promise.resolve(value),
+  };
+  try {
+    await assertRejects(
+      () => methods.preflightInstalledSmoke.execute(args, context),
+      Error,
+      "before the build",
+    );
+    await assertRejects(
+      () =>
+        methods.preflightInstalledSmoke.execute({
+          ...args,
+          legacyPackages: ["busybox"],
+          legacyArgv: ["pkg-config", "--modversion", "inih"],
+        }, context),
+      Error,
+      "must include an output",
+    );
+    const result = await methods.preflightInstalledSmoke.execute({
+      ...args,
+      legacyPackages: ["inih-dev", "pkgconf"],
+      legacyArgv: ["pkg-config", "--modversion", "inih"],
+    }, context);
+    assertEquals(result.dataHandles, [{
+      recipe: "core/inih",
+      mode: "legacy",
+      legacyPackages: ["inih-dev", "pkgconf"],
+      legacyArgv: ["pkg-config", "--modversion", "inih"],
+    }]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("installed smoke preflight accepts a recipe-local declaration without legacy inputs", async () => {
+  const dir = await smokePreflightTree(true);
+  try {
+    const result = await methods.preflightInstalledSmoke.execute({
+      checkoutPath: dir,
+      recipe: "core/inih",
+      legacyPackages: [],
+      legacyArgv: [],
+    }, {
+      writeResource: (_spec: string, _name: string, value: unknown) =>
+        Promise.resolve(value),
+    });
+    assertEquals(result.dataHandles, [{
+      recipe: "core/inih",
+      mode: "declared",
+      legacyPackages: [],
+      legacyArgv: [],
+    }]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 const sha256 = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
 const publicKey = "fixture public key";

@@ -211,6 +211,23 @@ jobs:
               type: succeeded
         weight: 0
         allowFailure: false
+      - name: preflight-smoke
+        description: Check smoke coverage before starting the expensive recipe build
+        task:
+          type: behavior
+          behavior: ${{ inputs.devBinding }}
+          methodName: preflightInstalledSmoke
+          inputs:
+            checkoutPath: ${{ data.latest(inputs.recipeBinding, "workspace").attributes.worktreePath }}
+            recipe: ${{ inputs.recipe }}
+            legacyPackages: ${{ inputs.smokePackages }}
+            legacyArgv: ${{ inputs.smokeArgv }}
+        dependsOn:
+          - step: set-version
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
       - name: validate
         task:
           type: behavior
@@ -220,7 +237,7 @@ jobs:
             recipe: ${{ inputs.recipe }}
             checkoutPath: ${{ data.latest(inputs.recipeBinding, "workspace").attributes.worktreePath }}
         dependsOn:
-          - step: set-version
+          - step: preflight-smoke
             condition:
               type: succeeded
         weight: 0

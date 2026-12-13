@@ -150,8 +150,8 @@ Each record has one of three states:
 
 - `fixed`: advisories the bump resolves, with CVE or GHSA IDs, severity when a
   source gives one, and the fixed-in version for GitHub advisories.
-- `none-known`: a source tracks the package and no advisory affects the
-  current version.
+- `none-known`: a source tracks the package and no advisory affects the current
+  version.
 - `no-data`: no source covers the package. This says nothing about whether the
   bump matters for security; read the release notes.
 
@@ -173,8 +173,8 @@ The scan also reads each recipe's scan data (`recipeBinding`, default
   no CVE ID is not recognized.
 - `embedded` is true when the recipe builds only `-dev` packages, as expat and
   libevent do. Its consumers link it at their own build time, so a fix reaches
-  users only when those recipes are rebuilt, and `dependents` names them. A
-  bump of such a recipe protects no one by itself.
+  users only when those recipes are rebuilt, and `dependents` names them. A bump
+  of such a recipe protects no one by itself.
 
 The scan can also read upstream's release notes, for fixes OSV has not indexed
 yet. A security release is often announced in the project's own notes days
@@ -183,18 +183,17 @@ before any database lists it, as git 2.53.1 was:
 - For a recipe with a GitHub repository, the bodies of the GitHub releases
   between the current and target versions are read. This needs no extra
   download.
-- For the recipes named in `deepNotes`, the source tarball at the target
-  version is downloaded (at most `maxTarballMiB`, default 100) and its notes
-  files are read: top-level `NEWS`, `CHANGES`, `ChangeLog`, `RELEASE-NOTES` and
-  similar, `doc/` and `docs/` copies, and per-version files such as
-  `Documentation/RelNotes/2.53.1.adoc`. Notes in bundled third-party
-  directories are ignored. Only named regular files are extracted, and a link
-  is never read.
+- For the recipes named in `deepNotes`, the source tarball at the target version
+  is downloaded (at most `maxTarballMiB`, default 100) and its notes files are
+  read: top-level `NEWS`, `CHANGES`, `ChangeLog`, `RELEASE-NOTES` and similar,
+  `doc/` and `docs/` copies, and per-version files such as
+  `Documentation/RelNotes/2.53.1.adoc`. Notes in bundled third-party directories
+  are ignored. Only named regular files are extracted, and a link is never read.
 
 Notes are scoped to the versions after the current one up to the target. A
 cumulative file is split at its version headings; a file whose headings cannot
-be recognized is skipped and reported, not guessed. An ID counts when it leads
-a list entry or sits in a paragraph that announces a fix, so "In response to
+be recognized is skipped and reported, not guessed. An ID counts when it leads a
+list entry or sits in a paragraph that announces a fix, so "In response to
 CVE-2019-1348, ..." does not make that CVE a fix in this release. A later
 release's notes often repeat an earlier fix ("merges up the fix that appears in
 v2.53.1 to address CVE-..."), so the notes at and below the current version are
@@ -212,10 +211,10 @@ lists each CVE against a product and the version ranges it affects, so:
 - `notAffected` lists IDs whose affected ranges, as NVD gives them, do not
   include the current version.
 
-Both are left out of `advisories`. Only IDs found in notes alone are checked this
-way. An ID from OSV or GitHub is already tied to a package and version, and one
-NVD has no usable data on stays listed. `tracked` records whether OSV knows the
-package at all, which is what makes an empty result `none-known` and not
+Both are left out of `advisories`. Only IDs found in notes alone are checked
+this way. An ID from OSV or GitHub is already tied to a package and version, and
+one NVD has no usable data on stays listed. `tracked` records whether OSV knows
+the package at all, which is what makes an empty result `none-known` and not
 `no-data`.
 
 Other matters of scope: a recipe removed from the tree keeps its last record, so
@@ -228,11 +227,11 @@ says so.
 Every CVE ID is then looked up in NVD for its CVSS score, severity and
 publication date, and in CISA's catalog for `knownExploited`. NVD allows five
 requests per 30 seconds without a key, so lookups are paced at one every 6.5
-seconds and limited to `nvdMaxLookups` (default 40) per scan, interleaved
-across recipes. Set `nvdApiKey` on the behavior for a faster pace. A severity
-that OSV or GitHub already gave is kept. Set `enrich: false` to skip the
-lookups. Requests go only to NVD, CISA, GitHub and OSV, never anywhere else.
-`recipes` limits a scan to the named recipes.
+seconds and limited to `nvdMaxLookups` (default 40) per scan, interleaved across
+recipes. Set `nvdApiKey` on the behavior for a faster pace. A severity that OSV
+or GitHub already gave is kept. Set `enrich: false` to skip the lookups.
+Requests go only to NVD, CISA, GitHub and OSV, never anywhere else. `recipes`
+limits a scan to the named recipes.
 
 ## Testing a signed candidate in QEMU
 
@@ -254,17 +253,18 @@ runtime dependency archives. A recipe whose packages need each other, such as
 `dbus` and `libdbus`, is smoked with all of its packages in the candidate
 repository. Package identity comes from the signed repository metadata, each
 archive is pinned by its recorded SHA-256, and the run fails if the resolution
-uses a package of the build that is not the candidate's. The public
-dependency snapshot never contains a candidate archive. The temporary resolution store is removed before
-QEMU boots. The guest has no network access. To replay a snapshot, set
-`dependenciesPath` to its directory (`repo.db`, `repo.db.sig`, and the archives
-in `packages/`). The `buildTimeoutMinutes` input defaults to 15 (maximum 60).
+uses a package of the build that is not the candidate's. The public dependency
+snapshot never contains a candidate archive. The temporary resolution store is
+removed before QEMU boots. The guest has no network access. To replay a
+snapshot, set `dependenciesPath` to its directory (`repo.db`, `repo.db.sig`, and
+the archives in `packages/`). The `buildTimeoutMinutes` input defaults to 15
+(maximum 60).
 
 The workflow checks the declaration, validates and builds in a private Mere
 root, and imports every package the recipe built using a disposable development
 key. It retains the signed repository and build logs, then removes the private
-signing home and build root before booting QEMU. The checkout's runner checks the
-installed store object and exact archive SHA-256 before running the test.
+signing home and build root before booting QEMU. The checkout's runner checks
+the installed store object and exact archive SHA-256 before running the test.
 `signed-candidate` and `candidate-smoke` records point to the archive, serial
 log, resolved profile, and (when prepared automatically) the dependency snapshot
 and its checksums. Local evidence lives under `.swamp/mere-dev/candidate-smoke/`
@@ -339,10 +339,13 @@ the check rather than falling back to another test.
 
 Without `smoke.json`, supply the legacy package list and exact argv and bind
 `@jeremy/mere-shell` to the same Mere root and version. The package list must
-include an output of the current build. `recipe-bump` calls that list
-`smokePackages`; `merelinux-change` calls it `packages`. Both use `smokeArgv`.
-For example, a smoke test of a development package can check its pkg-config
-metadata:
+include an output of the current build. `recipe-bump` preflights this coverage
+immediately after editing the worktree, before validation or the expensive
+build; it rejects an empty command, commands such as `true` or `echo`, and
+package lists that contain none of the recipe's declared outputs. `recipe-bump`
+calls that list `smokePackages`; `merelinux-change` calls it `packages`. Both
+use `smokeArgv`. For example, a smoke test of a development package can check
+its pkg-config metadata:
 
 ```sh
 swamp workflow run @jeremy/mere-dev/recipe-bump \
