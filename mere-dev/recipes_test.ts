@@ -323,6 +323,21 @@ Deno.test("recipe-bump delegates installed smoke without requiring legacy args f
   assertEquals(text.includes("legacyArgv: ${{ inputs.smokeArgv }}"), true);
 });
 
+Deno.test("recipe-bump preflights smoke coverage before validation and build", async () => {
+  const text = await workflow("recipe-bump.yaml");
+  const preflight = text.indexOf("methodName: preflightInstalledSmoke");
+  const validate = text.indexOf("methodName: validate");
+  const build = text.indexOf("methodName: build");
+  assertEquals(preflight > 0, true);
+  assertEquals(preflight < validate, true);
+  assertEquals(validate < build, true);
+  assertEquals(
+    text.includes("legacyPackages: ${{ inputs.smokePackages }}"),
+    true,
+  );
+  assertEquals(text.includes("legacyArgv: ${{ inputs.smokeArgv }}"), true);
+});
+
 Deno.test("recipe-rebuild names its branch after the new release, so a later rebuild never reuses it", async () => {
   const text = await workflow("recipe-rebuild.yaml");
   assertEquals(text.includes('"-rebuild"'), false);

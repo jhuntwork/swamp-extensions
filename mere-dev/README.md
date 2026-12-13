@@ -263,7 +263,10 @@ the check rather than falling back to another test.
 
 Without `smoke.json`, supply the legacy package list and exact argv and bind
 `@jeremy/mere-shell` to the same Mere root and version. The package list must
-include an output of the current build. `recipe-bump` calls that list
+include an output of the current build. `recipe-bump` preflights this coverage
+immediately after editing the worktree, before validation or the expensive build;
+it rejects an empty command, commands such as `true` or `echo`, and package lists
+that contain none of the recipe's declared outputs. `recipe-bump` calls that list
 `smokePackages`; `merelinux-change` calls it `packages`. Both use `smokeArgv`.
 For example, a smoke test of a development package can check its pkg-config
 metadata:
