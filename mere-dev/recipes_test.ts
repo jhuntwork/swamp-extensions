@@ -283,59 +283,21 @@ async function workflow(name: string) {
   return await Deno.readTextFile(new URL(`./${name}`, import.meta.url));
 }
 
-Deno.test("recipe-bump and recipe-rebuild check their bindings before touching anything", async () => {
-  for (const file of ["recipe-bump.yaml", "recipe-rebuild.yaml"]) {
-    const text = await workflow(file);
-    const at = (needle: string) => text.indexOf(needle);
-    assertEquals(at("name: check-bindings") > 0, true, file);
-    assertEquals(at("name: check-bindings") < at("name: scan"), true, file);
-    for (
-      const type of [
-        "@jeremy/mere-dev/recipes",
-        '"@jeremy/mere-dev"',
-        "@jeremy/github-pr",
-      ]
-    ) {
-      assertEquals(text.includes(type), true, `${file} ${type}`);
-    }
+Deno.test("recipe-rebuild checks its bindings before touching anything", async () => {
+  const file = "recipe-rebuild.yaml";
+  const text = await workflow(file);
+  const at = (needle: string) => text.indexOf(needle);
+  assertEquals(at("name: check-bindings") > 0, true, file);
+  assertEquals(at("name: check-bindings") < at("name: scan"), true, file);
+  for (
+    const type of [
+      "@jeremy/mere-dev/recipes",
+      '"@jeremy/mere-dev"',
+      "@jeremy/github-pr",
+    ]
+  ) {
+    assertEquals(text.includes(type), true, `${file} ${type}`);
   }
-  const bump = await workflow("recipe-bump.yaml");
-  assertEquals(
-    bump.includes('type: "@jeremy/mere-shell"'),
-    false,
-    "QEMU mode must not require a shell binding",
-  );
-  assertEquals(bump.includes('type: "@jeremy/mere-dev/source"'), true);
-});
-
-Deno.test("recipe-bump delegates installed smoke without requiring legacy args for a declared test", async () => {
-  const text = await workflow("recipe-bump.yaml");
-  assertEquals(
-    text.includes(
-      'workflowIdOrName: "@jeremy/mere-dev/recipe-installed-smoke"',
-    ),
-    true,
-  );
-  assertEquals(
-    text.includes("legacyPackages: ${{ inputs.smokePackages }}"),
-    true,
-  );
-  assertEquals(text.includes("legacyArgv: ${{ inputs.smokeArgv }}"), true);
-});
-
-Deno.test("recipe-bump preflights smoke coverage before validation and build", async () => {
-  const text = await workflow("recipe-bump.yaml");
-  const preflight = text.indexOf("methodName: preflightInstalledSmoke");
-  const validate = text.indexOf("methodName: validate");
-  const build = text.indexOf("methodName: build");
-  assertEquals(preflight > 0, true);
-  assertEquals(preflight < validate, true);
-  assertEquals(validate < build, true);
-  assertEquals(
-    text.includes("legacyPackages: ${{ inputs.smokePackages }}"),
-    true,
-  );
-  assertEquals(text.includes("legacyArgv: ${{ inputs.smokeArgv }}"), true);
 });
 
 Deno.test("recipe-rebuild names its branch after the new release, so a later rebuild never reuses it", async () => {
@@ -446,7 +408,14 @@ Deno.test("recordReviewNotes stores quoted entries as markdown, grouped by relea
     assertEquals(written[0].spec, "review-notes");
     assertEquals(
       written[0].data.notes,
-      `1.6.59:\n\n- ${ENTRIES.entries[0].quote}\n- ${ENTRIES.entries[1].quote}`,
+      [
+        "1.6.59:",
+        "",
+        "- Fixed CVE-2026-46675 (medium severity): Use-after-free of zlib input",
+        "  in png_read_end after incomplete zTXt, iTXt or iCCP decompression.",
+        "- Prevented a double free of png_struct members after an allocation",
+        "  failure.",
+      ].join("\n"),
     );
     assertEquals(
       written[0].data.source,
@@ -715,4 +684,126 @@ Deno.test("gc removes old clean bump worktrees and old downloads, and reports wh
   } finally {
     await Deno.remove(repo, { recursive: true });
   }
+});
+
+Deno.test("gc leaves a locked worktree and a worktree git cannot read, and still cleans the rest", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "mere-gc-" });
+  try {
+    const checkout = join(repo, ".swamp", "mere", "checkouts", "merelinux");
+    await Deno.mkdir(checkout, { recursive: true });
+    await git(checkout, "init", "-q", "-b", "main");
+    await Deno.writeTextFile(join(checkout, "README"), "x");
+    await git(checkout, "add", ".");
+    await git(checkout, "commit", "-q", "-m", "init");
+    const worktrees = join(repo, ".swamp", "mere", "worktrees");
+    await Deno.mkdir(worktrees, { recursive: true });
+    for (const name of ["bump-a-clean", "bump-b-locked", "bump-c-broken"]) {
+      await git(
+        checkout,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        name,
+        join(worktrees, name),
+      );
+    }
+    await git(checkout, "worktree", "lock", join(worktrees, "bump-b-locked"));
+    // Break the link from the worktree back to the checkout.
+    await Deno.remove(join(worktrees, "bump-c-broken", ".git"));
+    const old = new Date(Date.now() - 30 * 86_400_000);
+    for (const name of ["bump-a-clean", "bump-b-locked", "bump-c-broken"]) {
+      await Deno.utime(join(worktrees, name), old, old);
+    }
+    const written: { data: Record<string, unknown> }[] = [];
+    await model.methods.gc.execute({
+      olderThanDays: 14,
+      downloadsOlderThanDays: 30,
+      apply: true,
+    }, {
+      repoDir: repo,
+      signal: new AbortController().signal,
+      definition: { name: "merelinux" },
+      globalArgs: model.globalArguments.parse({
+        checkoutPath: checkout,
+        ensureCheckout: false,
+      }),
+      writeResource: (
+        _spec: string,
+        name: string,
+        data: Record<string, unknown>,
+      ) => {
+        written.push({ data });
+        return Promise.resolve({ name });
+      },
+      readModelData: () => Promise.resolve([]),
+    } as never);
+    const items = written[0].data.items as {
+      path: string;
+      removed: boolean;
+      skipped?: string;
+    }[];
+    const byName = (name: string) =>
+      items.find((item) => item.path.endsWith(name))!;
+    assertEquals(byName("bump-a-clean").removed, true);
+    assertEquals(byName("bump-b-locked").removed, false);
+    assertEquals(
+      String(byName("bump-b-locked").skipped).includes("lock"),
+      true,
+    );
+    assertEquals(byName("bump-c-broken").removed, false);
+    assertEquals(
+      byName("bump-c-broken").skipped !== undefined,
+      true,
+    );
+    await Deno.stat(join(worktrees, "bump-b-locked"));
+    await Deno.stat(join(worktrees, "bump-c-broken"));
+  } finally {
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
+Deno.test("summarize needs no build when devBinding is empty, and still needs one when it is named", async () => {
+  const data = {
+    change: [{
+      name: "change-libpng",
+      version: { before: "1.6.56", after: "1.6.59" },
+      release: { before: 2, after: 1 },
+      sources: [],
+    }],
+    recipe: [{ name: "libpng", depends: [] }],
+    bump: [{
+      name: "bump-libpng",
+      bumpKind: "patch",
+      targetSource: "latestInSeries",
+      needsMigration: false,
+      hardcodedVersion: { exact: false, series: false },
+      releaseNotesUrl: "https://example.test/notes",
+    }],
+  };
+  const { context: ctx, written } = notesContext(data);
+  await model.methods.summarize.execute({
+    recipe: "desktop/libpng",
+    sourceBinding: "s",
+    devBinding: "",
+    runId: "r",
+    requireReviewNotes: false,
+  }, ctx as never);
+  assertEquals(
+    written.find((w) => w.spec === "summary")!.data.title,
+    "libpng: upgrade to 1.6.59",
+  );
+  const named = notesContext(data);
+  await assertRejects(
+    () =>
+      model.methods.summarize.execute({
+        recipe: "desktop/libpng",
+        sourceBinding: "s",
+        devBinding: "d",
+        runId: "r",
+        requireReviewNotes: false,
+      }, named.context as never),
+    Error,
+    'no build-result "build-result" in d',
+  );
 });

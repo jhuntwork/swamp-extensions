@@ -62,9 +62,30 @@ export function checkEntries(
 }
 
 /**
+ * One bullet wrapped at `width` columns, continuation lines indented under the
+ * text. A word longer than the width, such as a URL, stays whole.
+ */
+export function wrapBullet(text: string, width = 72): string {
+  const lines: string[] = [];
+  let line = "-";
+  let fresh = true;
+  for (const word of text.split(" ")) {
+    if (!fresh && line.length + 1 + word.length > width) {
+      lines.push(line);
+      line = " ";
+      fresh = true;
+    }
+    line += ` ${word}`;
+    fresh = false;
+  }
+  lines.push(line);
+  return lines.join("\n");
+}
+
+/**
  * Markdown for the PR body: each release's label, then its quotes as bullets,
- * in the order given. Quotes are written exactly as the changelog has them,
- * with whitespace collapsed to a single line.
+ * in the order given and wrapped at 72 columns, the width a commit message
+ * body is held to. Quotes are the changelog's words with whitespace collapsed.
  */
 export function renderEntries(entries: NoteEntry[]): string {
   const groups: { version: string; quotes: string[] }[] = [];
@@ -75,6 +96,8 @@ export function renderEntries(entries: NoteEntry[]): string {
     else groups.push({ version: entry.version, quotes: [quote] });
   }
   return groups
-    .map((g) => `${g.version}:\n\n${g.quotes.map((q) => `- ${q}`).join("\n")}`)
+    .map((g) =>
+      `${g.version}:\n\n${g.quotes.map((q) => wrapBullet(q)).join("\n")}`
+    )
     .join("\n\n");
 }

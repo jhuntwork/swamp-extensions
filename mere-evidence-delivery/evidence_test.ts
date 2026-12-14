@@ -98,3 +98,111 @@ Deno.test("the title and rationale inputs describe the standard", async () => {
   assertEquals(rationale.description?.includes("72"), true);
   assertEquals(rationale.description?.includes("signed evidence"), true);
 });
+
+type BumpJob = {
+  name: string;
+  dependsOn?: { job: string; condition: { type: string } }[];
+  steps: (Step & { allowFailure?: boolean })[];
+};
+
+async function bump() {
+  return parse(
+    await Deno.readTextFile(new URL("./recipe-bump.yaml", import.meta.url)),
+  ) as {
+    name: string;
+    inputs: {
+      required: string[];
+      properties: Record<string, { default?: unknown }>;
+    };
+    jobs: BumpJob[];
+  };
+}
+
+Deno.test("recipe-bump builds nothing itself and hands the committed edit to the attested delivery", async () => {
+  const workflow = await bump();
+  assertEquals(workflow.name, "@jeremy/mere-evidence-delivery/recipe-bump");
+  const all = workflow.jobs.flatMap((job) => job.steps);
+  for (
+    const method of ["validate", "build", "importOutputs", "discardBuild"]
+  ) {
+    assertEquals(
+      all.some((step) => step.task.methodName === method),
+      false,
+      method,
+    );
+  }
+  assertEquals(
+    all.filter((step) => step.task.workflowIdOrName !== undefined).map((step) =>
+      step.task.workflowIdOrName
+    ),
+    ["@jeremy/mere-evidence-delivery/recipe-attested-delivery"],
+  );
+  const delivery = all.find((step) => step.name === "attested-delivery")!;
+  const inputs = delivery.task.inputs!;
+  for (
+    const key of [
+      "checkoutPath",
+      "recipe",
+      "branch",
+      "baseSha",
+      "allowedPaths",
+      "title",
+      "rationale",
+      "mereBinaryPath",
+      "cosignBinary",
+      "signerBinding",
+    ]
+  ) {
+    assertEquals(typeof inputs[key], "string", key);
+  }
+  // The text and the scope come from what the bump recorded.
+  assertEquals(String(inputs.title).includes('"summary-"'), true);
+  assertEquals(String(inputs.rationale).includes('"summary-"'), true);
+  assertEquals(String(inputs.baseSha).includes('"change-"'), true);
+  assertEquals(
+    workflow.inputs.required.sort(),
+    ["cosignBinary", "mereBinaryPath", "recipe"],
+  );
+});
+
+Deno.test("recipe-bump writes the pull request text before the build, and removes the worktree after delivery", async () => {
+  const workflow = await bump();
+  const order = workflow.jobs.map((job) => job.name);
+  assertEquals(order, ["prepare", "edit", "review", "deliver", "cleanup"]);
+  const review = workflow.jobs.find((job) => job.name === "review")!;
+  const summarize = review.steps.find((step) => step.name === "summarize")!;
+  assertEquals(summarize.task.inputs?.devBinding, "");
+  const dependsOn = (job: string) =>
+    workflow.jobs.find((candidate) => candidate.name === job)!.dependsOn!.map((
+      dependency,
+    ) => [dependency.job, dependency.condition.type]);
+  assertEquals(dependsOn("review"), [["edit", "succeeded"]]);
+  assertEquals(dependsOn("deliver"), [["review", "succeeded"]]);
+  assertEquals(dependsOn("cleanup"), [["deliver", "succeeded"]]);
+  const cleanup = workflow.jobs.find((job) => job.name === "cleanup")!;
+  assertEquals(cleanup.steps[0].task.methodName, "cleanWorktree");
+  assertEquals(cleanup.steps[0].allowFailure, true);
+});
+
+Deno.test("recipe-bump checks every binding it needs before it downloads anything", async () => {
+  const workflow = await bump();
+  const prepare = workflow.jobs[0].steps;
+  assertEquals(prepare.map((step) => step.name), [
+    "check-bindings",
+    "scan",
+    "plan",
+  ]);
+  const text = await Deno.readTextFile(
+    new URL("./recipe-bump.yaml", import.meta.url),
+  );
+  for (
+    const type of [
+      "@jeremy/mere-dev/recipes",
+      "@jeremy/mere-dev/source",
+      "@jeremy/github-pr",
+      "@dataverket/cosign/signer",
+    ]
+  ) {
+    assertEquals(text.includes(`type: "${type}"`), true, type);
+  }
+});

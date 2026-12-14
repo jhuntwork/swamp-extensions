@@ -94,6 +94,33 @@ Deno.test("entries render grouped by version, in order, one bullet per quote", (
   );
 });
 
+Deno.test("a long quote wraps at 72 columns under its bullet, and a URL stays whole", () => {
+  const quote =
+    "This release fixes 33 security issues found during a focused audit of rsync's path handling and daemon protocol, a companion fuzzing pass.";
+  const rendered = renderEntries([
+    { version: "3.5.0", quote },
+    {
+      version: "3.5.0",
+      quote: `See https://example.org/${"x".repeat(80)} now`,
+    },
+  ]);
+  const lines = rendered.split("\n");
+  assertEquals(lines.slice(2, 5), [
+    "- This release fixes 33 security issues found during a focused audit of",
+    "  rsync's path handling and daemon protocol, a companion fuzzing pass.",
+    "- See",
+  ]);
+  assertEquals(lines.at(-1), "  now");
+  for (const line of lines) {
+    if (!line.includes("https://")) assertEquals(line.length <= 72, true, line);
+  }
+  // Re-joining the wrapped bullet gives back the quote.
+  assertEquals(
+    collapse(lines.slice(2, 4).join(" ").replace(/^- /, "")),
+    quote,
+  );
+});
+
 Deno.test("cross-repository and GH- issue references are refused too", () => {
   const refused =
     "contains an issue reference, which would link an unrelated issue";

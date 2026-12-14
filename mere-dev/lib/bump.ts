@@ -34,7 +34,7 @@ export interface SummaryInput {
     releaseNotesUrl?: string;
     releaseSummary?: string;
   };
-  build: {
+  build?: {
     arch: string;
     durationMs: number;
     noCache: boolean;

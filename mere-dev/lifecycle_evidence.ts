@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { basename, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { z } from "npm:zod@4.1.12";
+import { discardTree, treeBytes } from "./lib/discard.ts";
 import { runChecked } from "./lib/runner.ts";
 
 const workflow = "@jeremy/mere-dev/recipe-candidate-validation";
@@ -44,6 +45,8 @@ const evidenceArgs = z.object({
     archiveSha256: sha,
   }).nullable(),
 });
+
+const discardArgs = z.object({ workspace: absolute });
 
 type Context = {
   signal?: AbortSignal;
@@ -205,8 +208,49 @@ export const extension = {
       lifetime: "7d",
       garbageCollection: 5,
     },
+    lifecycleCleanup: {
+      description:
+        "The private build root removed after a statement was signed",
+      schema: z.object({
+        workspace: absolute,
+        removedBytes: z.number().int().nonnegative(),
+      }),
+      lifetime: "7d",
+      garbageCollection: 5,
+    },
   },
   methods: [{
+    discardLifecycleRoot: {
+      description:
+        "Remove the private Mere root a lifecycle validation built in, once its statement is signed. The statement, bundle and smoke evidence stay. Only the root of a run-* workspace under .swamp/mere-dev/lifecycle is removed.",
+      arguments: discardArgs,
+      execute: async (
+        args: z.infer<typeof discardArgs>,
+        ctx: Context,
+      ) => {
+        const parent = join(ctx.repoDir, ".swamp", "mere-dev", "lifecycle");
+        if (
+          dirname(args.workspace) !== parent ||
+          !/^run-[A-Za-z0-9]+$/.test(basename(args.workspace))
+        ) {
+          throw new Error(
+            `${args.workspace} is not a lifecycle run workspace of this repository`,
+          );
+        }
+        const root = join(args.workspace, "root");
+        const removedBytes = await treeBytes(root, ctx.signal).catch(() => 0);
+        await discardTree(root);
+        ctx.logger?.info("Removed the private build root of {workspace}", {
+          workspace: args.workspace,
+        });
+        const handle = await ctx.writeResource(
+          "lifecycleCleanup",
+          "lifecycle-cleanup",
+          { workspace: args.workspace, removedBytes },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
     inspectLifecycleSource: {
       description:
         "Record a clean committed recipe tree and reserve its run-local workspace",
