@@ -268,6 +268,13 @@ snapshot, set `dependenciesPath` to its directory (`repo.db`, `repo.db.sig`, and
 the archives in `packages/`). The `buildTimeoutMinutes` input defaults to 15
 (maximum 60).
 
+The guest profile holds only the candidate and its dependencies. A
+`smoke.json` that needs more, such as a shell for a package that does not depend
+on one, lists public packages in `tools`. The host adds them by name to the
+dependency request, so they and their dependencies enter the snapshot like any
+other runtime dependency, and the checkout's runner adds them to the guest
+profile.
+
 The workflow checks the declaration, validates and builds in a private Mere
 root, and imports every package the recipe built using a disposable development
 key. It retains the signed repository and build logs, then removes the private

@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   assertCandidatesResolved,
   candidateSet,
+  dependencyRequest,
   extension,
 } from "./candidate_smoke.ts";
 
@@ -551,9 +552,14 @@ Deno.test("installed QEMU smoke uses the recorded imported archive, not another 
         writeResource: (_spec: string, _name: string, value: unknown) =>
           Promise.resolve(value),
       };
+      await Deno.writeTextFile(
+        join(input.recipeDir, "smoke.json"),
+        '{"package":"htop","tools":["busybox"]}',
+      );
       const result = await methods.planInstalledSmoke.execute(args, context);
       const planned = result.dataHandles[0] as {
         mode: string;
+        input: { tools?: string[] };
         built: {
           archive: string;
           archiveSha256: string;
@@ -561,6 +567,7 @@ Deno.test("installed QEMU smoke uses the recorded imported archive, not another 
         };
       };
       assertEquals(planned.mode, "qemu");
+      assertEquals(planned.input.tools, ["busybox"]);
       assertEquals(planned.built.archive, archive);
       assertEquals(planned.built.archiveSha256, args.build.outputs[0].sha256);
       // The rest of the build travels with the smoked package, pinned by digest.
@@ -603,4 +610,16 @@ Deno.test("candidate workflow sends the signed build record directly to smoke wi
     "smokeSignedCandidate",
   ]);
   assert(steps[2].task.inputs.built.includes('"signed-candidate"'));
+});
+
+Deno.test("the dependency request pins the candidate and names each declared tool", () => {
+  const hash = "a".repeat(64);
+  assertEquals(
+    dependencyRequest("openssl", hash, []),
+    `profile {\n package "openssl" content-hash="${hash}"\n}\n`,
+  );
+  assertEquals(
+    dependencyRequest("openssl", hash, ["busybox", "jq"]),
+    `profile {\n package "openssl" content-hash="${hash}"\n package "busybox"\n package "jq"\n}\n`,
+  );
 });
