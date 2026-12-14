@@ -23,6 +23,8 @@ const inspected = z.object({
   recipeSha256: sha,
   declarationSha256: sha,
   package: packageName,
+  /** Public packages the declaration adds to the guest profile, such as a shell. */
+  tools: z.array(packageName).optional(),
 });
 const smokeArtifact = z.object({
   workspace: absolute,
@@ -235,7 +237,7 @@ async function inspectDeclaration(
       context,
     );
     const declaration = join(recipeDir, "smoke.json");
-    const { package: output } = JSON.parse(
+    const { package: output, tools } = JSON.parse(
       await Deno.readTextFile(declaration),
     );
     return inspected.parse({
@@ -244,6 +246,7 @@ async function inspectDeclaration(
       recipeDir,
       mereBinaryPath,
       package: output,
+      tools: tools ?? [],
       mereBinarySha256: await digest(mereBinaryPath),
       recipeSha256: await digest(join(recipeDir, "recipe.kdl")),
       declarationSha256: await digest(declaration),
@@ -347,6 +350,21 @@ export function assertCandidatesResolved(
   }
 }
 
+/**
+ * The profile resolved on the host to find what the guest must be able to
+ * install: the candidate pinned by content hash, then any declared tools by
+ * name, which resolve from the public repository like its dependencies do.
+ */
+export function dependencyRequest(
+  candidate: string,
+  contentHash: string,
+  tools: readonly string[],
+): string {
+  return `profile {\n package "${candidate}" content-hash="${contentHash}"\n${
+    tools.map((tool) => ` package "${tool}"\n`).join("")
+  }}\n`;
+}
+
 async function prepareDependencyMirror(
   input: z.infer<typeof inspected>,
   built: z.infer<typeof smokeArtifact>,
@@ -407,7 +425,7 @@ async function prepareDependencyMirror(
     const profile = join(attempt, "dependency-request.kdl");
     await Deno.writeTextFile(
       profile,
-      `profile {\n package "${input.package}" content-hash="${contentHash}"\n}\n`,
+      dependencyRequest(input.package, contentHash, input.tools ?? []),
     );
     await mere("deps-resolve", [
       "profile",
