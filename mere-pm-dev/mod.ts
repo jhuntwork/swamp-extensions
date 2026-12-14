@@ -201,6 +201,11 @@ const ReviewPacketSchema = z.object({
   baseSha: z.string(),
   patchPath: z.string(),
   bytes: z.number(),
+  /**
+   * SHA-256 of the patch, in hex: the same tree gives the same patch, so a
+   * delivery can show that what it pushes is what was checked and reviewed.
+   */
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
   files: z.array(z.string()),
   outOfScope: z.array(z.string()),
 });
@@ -623,11 +628,13 @@ export async function writeReviewPacket(
   const patchPath = `${args.sourcePath}/${REVIEW_PATCH_RELATIVE_PATH}`;
   const bytes = new TextEncoder().encode(args.patch);
   await Deno.writeFile(patchPath, bytes);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   const packet = {
     sourcePath: args.sourcePath,
     baseSha: args.baseSha,
     patchPath,
     bytes: bytes.length,
+    sha256: [...digest].map((b) => b.toString(16).padStart(2, "0")).join(""),
     files: [...new Set(args.files)].sort(),
     outOfScope: outOfScope(args.files, args.allowedPaths),
   };
@@ -671,7 +678,7 @@ function logCompletion(
 /** Source-tree validation for the Mere package manager itself. */
 export const model = {
   type: "@jeremy/mere-pm-dev",
-  version: "2026.12.13.1",
+  version: "2026.12.14.1",
   description:
     "Build and validate an explicit Mere package-manager source tree using fixed Zig commands run in a Mere shell namespace, and prepare a change's patch for a read-only reviewer.",
   globalArguments: GlobalArgsSchema,
@@ -783,6 +790,14 @@ export const model = {
       toVersion: "2026.12.13.1",
       description:
         "Add the reviewPacket method and review-packet resource, which hand a read-only reviewer the change's patch as a file. Global arguments unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2026.12.14.1",
+      description:
+        "review-packet records the patch's SHA-256, so delivery can show it pushes the tree that was checked. Global arguments unchanged.",
       upgradeAttributes: (
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
