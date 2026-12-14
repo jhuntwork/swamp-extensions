@@ -63,9 +63,13 @@ inputs:
       description: Proceed for a recipe whose scripts spell out its version
     repository:
       type: string
-      default: local
-      pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
-      description: Isolated Mere development repository receiving build outputs
+      default: ""
+      pattern: "^([A-Za-z0-9][A-Za-z0-9._-]{0,63})?$"
+      description: >-
+        Development repository receiving the build's packages. Empty, the
+        default, makes a repository for this run that holds only this build's
+        packages and is removed when the build has been tested. Name one only
+        to keep the packages in a shared repository.
     smokeDependenciesPath:
       type: string
       default: ""
@@ -259,13 +263,16 @@ jobs:
         weight: 0
         allowFailure: false
       - name: import-outputs
-        description: Import the current build outputs into the isolated local repository
+        description: Import this build's packages, and only them, into the repository for this run
         task:
           type: behavior
           behavior: ${{ inputs.devBinding }}
           methodName: importOutputs
           inputs:
             repository: ${{ inputs.repository }}
+            runId: ${{ run.id }}
+            archives: >-
+              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.outputs.map(o, o.path) }}
         dependsOn:
           - step: build
             condition:
@@ -282,7 +289,8 @@ jobs:
             recipe: ${{ inputs.recipe }}
             build: >-
               ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes }}
-            repository: ${{ inputs.repository }}
+            repository: >-
+              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "import-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.repository }}
             dependenciesPath: ${{ inputs.smokeDependenciesPath }}
             shellBinding: ${{ inputs.shellBinding }}
             legacyPackages: ${{ inputs.smokePackages }}
@@ -293,6 +301,30 @@ jobs:
               type: succeeded
         weight: 0
         allowFailure: false
+      - name: discard-build
+        description: Remove this build's export, workspaces and run repository from the Mere root once its packages are tested, whether the test passed or failed. A failed build is not reached, so its workspace stays for diagnosis.
+        task:
+          type: behavior
+          behavior: ${{ inputs.devBinding }}
+          methodName: discardBuild
+          inputs:
+            name: >-
+              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.name }}
+            version: >-
+              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.version }}
+            release: >-
+              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.release }}
+            repository: >-
+              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "import-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.repository }}
+        dependsOn:
+          - step: smoke-installed-packages
+            condition:
+              type: or
+              conditions:
+                - type: succeeded
+                - type: failed
+        weight: 0
+        allowFailure: true
     dependsOn:
       - job: prepare
         condition:
@@ -369,6 +401,25 @@ jobs:
         allowFailure: false
     dependsOn:
       - job: review
+        condition:
+          type: succeeded
+    weight: 0
+  - name: cleanup
+    description: Remove this run's worktree and local branch once the pull request exists; nothing pushed is affected
+    steps:
+      - name: remove-worktree
+        task:
+          type: behavior
+          behavior: ${{ inputs.recipeBinding }}
+          methodName: cleanWorktree
+          inputs:
+            key: ${{ data.latest(inputs.sourceBinding, "bump-" + inputs.recipe.split("/")[1]).attributes.branch }}
+            branch: ${{ data.latest(inputs.sourceBinding, "bump-" + inputs.recipe.split("/")[1]).attributes.branch }}
+        dependsOn: []
+        weight: 0
+        allowFailure: true
+    dependsOn:
+      - job: deliver
         condition:
           type: succeeded
     weight: 0

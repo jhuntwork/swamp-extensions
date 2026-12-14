@@ -487,3 +487,251 @@ Deno.test("recipe names must be <category>/<name>", () => {
     true,
   );
 });
+
+// --- run-scoped repositories and cleanup ------------------------------------
+
+const execMethod = (name: "importOutputs" | "discardBuild" | "gc") =>
+  // deno-lint-ignore no-explicit-any
+  (model.methods[name] as any).execute as (
+    args: Record<string, unknown>,
+    // deno-lint-ignore no-explicit-any
+    context: any,
+  ) => Promise<unknown>;
+
+const RUN = "292642f0-7ff3-48ba-9761-d1e5b87b4252";
+const DAY = 24 * 60 * 60 * 1000;
+
+async function makeOld(path: string, days: number) {
+  const when = new Date(Date.now() - days * DAY);
+  await Deno.utime(path, when, when);
+}
+
+async function exportBuild(root: string, tuple: string, arch = "x86_64") {
+  const dir = join(root, "mere", "dev", "outputs", `${tuple}-${arch}`);
+  await Deno.mkdir(dir, { recursive: true });
+  const archive = join(dir, `${tuple}-${arch}-${"a".repeat(64)}.pkg.tar.zst`);
+  await Deno.writeTextFile(archive, "archive");
+  return archive;
+}
+
+Deno.test("importOutputs imports only the named archives into a repository made for the run", async () => {
+  const f = await fixture('printf "%s\\n" "$*" >> "$0.log"; exit 0');
+  try {
+    const archive = await exportBuild(f.root, "demo-1.0-1");
+    const repo = join(f.root, "mere", "dev", "repo", "run-292642f0-7ff3");
+    await Deno.mkdir(repo, { recursive: true });
+    await Deno.writeTextFile(join(repo, "stale"), "an earlier attempt");
+    await f.run(() =>
+      execMethod("importOutputs")(
+        { repository: "", runId: RUN, archives: [archive] },
+        f.context,
+      )
+    );
+    assertEquals(
+      (await Deno.readTextFile(join(f.base, "mere.log"))).trim(),
+      `--root ${f.root} dev import run-292642f0-7ff3 ${archive} --force`,
+    );
+    assertEquals(f.written[0].data.repository, "run-292642f0-7ff3");
+    assertEquals(f.written[0].data.archives, [archive]);
+    await assertRejects(() => Deno.stat(join(repo, "stale")));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+Deno.test("importOutputs refuses a run repository without archives, a bad run id, and archives from elsewhere", async () => {
+  const f = await fixture("exit 0");
+  try {
+    const archive = await exportBuild(f.root, "demo-1.0-1");
+    const run = (args: Record<string, unknown>) =>
+      f.run(() => execMethod("importOutputs")(args, f.context));
+    await assertRejects(
+      () => run({ repository: "", runId: RUN }),
+      Error,
+      "pass archives",
+    );
+    await assertRejects(
+      () => run({ repository: "run-x", archives: [] }),
+      Error,
+      "pass archives",
+    );
+    await assertRejects(
+      () => run({ repository: "", runId: "nope", archives: [archive] }),
+      Error,
+      "workflow run id",
+    );
+    await assertRejects(
+      () => run({ repository: "local", archives: ["/etc/passwd"] }),
+      Error,
+      "not a package archive",
+    );
+    assertEquals(f.written.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+Deno.test("discardBuild removes one build's export, workspaces and run repository and nothing else", async () => {
+  const f = await fixture("exit 0");
+  try {
+    const dev = join(f.root, "mere", "dev");
+    await exportBuild(f.root, "demo-1.0-1");
+    await exportBuild(f.root, "demo-1.0-10");
+    await exportBuild(f.root, "other-2.0-1");
+    for (
+      const dir of [
+        join(dev, "build", "demo-1.0-1-0123456789abcdef"),
+        join(dev, "build", "demo-1.0-10-0123456789abcdef"),
+        join(dev, "build", "other-2.0-1-0123456789abcdef"),
+        join(dev, "repo", "run-292642f0-7ff3"),
+        join(dev, "repo", "run-other"),
+        join(dev, "repo", "local"),
+      ]
+    ) await Deno.mkdir(dir, { recursive: true });
+    const discard = (repository: string) =>
+      f.run(() =>
+        execMethod("discardBuild")(
+          { name: "demo", version: "1.0", release: 1, repository },
+          f.context,
+        )
+      );
+    await discard("run-292642f0-7ff3");
+    const left = async (parent: string) => {
+      const names: string[] = [];
+      for await (const entry of Deno.readDir(join(dev, parent))) {
+        names.push(entry.name);
+      }
+      return names.sort();
+    };
+    assertEquals(await left("outputs"), [
+      "demo-1.0-10-x86_64",
+      "other-2.0-1-x86_64",
+    ]);
+    assertEquals(await left("build"), [
+      "demo-1.0-10-0123456789abcdef",
+      "other-2.0-1-0123456789abcdef",
+    ]);
+    assertEquals(await left("repo"), ["local", "run-other"]);
+    const result = f.written.at(-1)!;
+    assertEquals(result.spec, "discard-result");
+    assertEquals(
+      (result.data.removed as { category: string }[]).map((r) => r.category)
+        .sort(),
+      ["build-output", "build-workspace", "run-repository"],
+    );
+    assertEquals(result.data.repositoryKept, false);
+    // A shared repository is never removed.
+    await exportBuild(f.root, "demo-1.0-1");
+    await discard("local");
+    assertEquals(await left("repo"), ["local", "run-other"]);
+    assertEquals(f.written.at(-1)!.data.repositoryKept, true);
+    await Deno.stat(join(f.root, "mere", "store"));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+Deno.test("gc reports by default and, with apply, removes only old build state", async () => {
+  const f = await fixture("exit 0");
+  const previous = Deno.env.get("SWAMP_REPO_DIR");
+  Deno.env.set("SWAMP_REPO_DIR", f.base);
+  try {
+    const dev = join(f.root, "mere", "dev");
+    const evidence = join(f.base, ".swamp", "mere-dev");
+    const old = [
+      join(dev, "build", "demo-1.0-1-0123456789abcdef"),
+      join(dev, "outputs", "demo-1.0-1-x86_64"),
+      join(dev, "repo", "run-292642f0-7ff3"),
+      join(evidence, "candidate-smoke", "run-abc"),
+      join(evidence, "lifecycle", "run-def"),
+    ];
+    const recent = [
+      join(dev, "build", "demo-1.0-2-0123456789abcdef"),
+      join(dev, "repo", "run-recent"),
+      join(evidence, "candidate-smoke", "run-new"),
+    ];
+    const never = [
+      join(dev, "repo", "local"),
+      join(f.root, "mere", "store"),
+      join(f.root, "mere", "keys"),
+    ];
+    for (const dir of [...old, ...recent]) {
+      await Deno.mkdir(dir, { recursive: true });
+      await Deno.writeTextFile(join(dir, "file"), "x".repeat(2048));
+    }
+    await Deno.mkdir(join(dev, "repo", "local"), { recursive: true });
+    for (const dir of old) await makeOld(dir, 10);
+    await makeOld(join(dev, "repo", "local"), 400);
+    const gc = (apply: boolean) =>
+      f.run(() => execMethod("gc")({ olderThanDays: 7, apply }, f.context));
+    const exists = async (path: string) => {
+      try {
+        await Deno.stat(path);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    await gc(false);
+    const report = f.written.at(-1)!;
+    assertEquals(report.spec, "gc-result");
+    assertEquals(report.data.apply, false);
+    assertEquals(
+      (report.data.items as { path: string; removed: boolean }[]).map((i) =>
+        i.path
+      ).sort(),
+      [...old].sort(),
+    );
+    assertEquals(report.data.removedBytes, 0);
+    assertEquals((report.data.bytes as number) >= 5 * 2048, true);
+    for (const dir of old) assertEquals(await exists(dir), true);
+
+    await gc(true);
+    const done = f.written.at(-1)!;
+    assertEquals(done.data.apply, true);
+    assertEquals(done.data.removedBytes, done.data.bytes);
+    for (const dir of old) assertEquals(await exists(dir), false);
+    for (const dir of [...recent, ...never]) {
+      assertEquals(await exists(dir), true, dir);
+    }
+  } finally {
+    if (previous === undefined) Deno.env.delete("SWAMP_REPO_DIR");
+    else Deno.env.set("SWAMP_REPO_DIR", previous);
+    await f.cleanup();
+  }
+});
+
+Deno.test("gc runs mere store clean only when asked, and as a dry run unless applied", async () => {
+  const f = await fixture(
+    'printf "%s\\n" "$*" >> "$0.log"; echo cleaned; exit 0',
+  );
+  const previous = Deno.env.get("SWAMP_REPO_DIR");
+  Deno.env.set("SWAMP_REPO_DIR", f.base);
+  try {
+    await f.run(() =>
+      execMethod("gc")({ olderThanDays: 7, cleanStore: true }, f.context)
+    );
+    assertEquals(
+      (await Deno.readTextFile(join(f.base, "mere.log"))).trim(),
+      `--root ${f.root} store clean --dry-run`,
+    );
+    assertEquals(
+      (f.written.at(-1)!.data.store as { dryRun: boolean }).dryRun,
+      true,
+    );
+    await f.run(() =>
+      execMethod("gc")(
+        { olderThanDays: 7, cleanStore: true, apply: true },
+        f.context,
+      )
+    );
+    const lines = (await Deno.readTextFile(join(f.base, "mere.log"))).trim()
+      .split("\n");
+    assertEquals(lines.at(-1), `--root ${f.root} store clean`);
+  } finally {
+    if (previous === undefined) Deno.env.delete("SWAMP_REPO_DIR");
+    else Deno.env.set("SWAMP_REPO_DIR", previous);
+    await f.cleanup();
+  }
+});

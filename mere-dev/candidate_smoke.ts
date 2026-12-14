@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { z } from "npm:zod@4.1.12";
 import { parseFingerprint } from "./lib/build.ts";
+import { discardTree as discardBuildRoot } from "./lib/discard.ts";
 import { runCommand } from "./lib/runner.ts";
 import { parseRecipe } from "./lib/kdl.ts";
 
@@ -175,27 +176,6 @@ async function retainBuildLog(root: string, workspace: string) {
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
-}
-
-async function discardBuildRoot(root: string) {
-  // A disposable Mere store has read-only directories. Make only directories
-  // under this run's private build root removable; never traverse symlinks.
-  async function unlock(directory: string) {
-    await Deno.chmod(directory, 0o700);
-    for await (const entry of Deno.readDir(directory)) {
-      if (entry.isDirectory) await unlock(join(directory, entry.name));
-    }
-  }
-  try {
-    if (!(await Deno.lstat(root)).isDirectory) {
-      throw new Error(`Refusing to clean a non-directory build root: ${root}`);
-    }
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return;
-    throw error;
-  }
-  await unlock(root);
-  await Deno.remove(root, { recursive: true });
 }
 
 async function selectArchive(root: string, name: string) {

@@ -13,6 +13,17 @@ import {
   removeLegacyRepositoryConfig,
   removeUninitializedRepository,
 } from "./lib/build.ts";
+import {
+  assertOutputArchives,
+  childDirectories,
+  discardTree,
+  escapeRegExp,
+  repositoryDir,
+  RUN_REPOSITORY_PREFIX,
+  runRepositoryName,
+  staleChildren,
+  treeBytes,
+} from "./lib/discard.ts";
 
 const GITHUB_API =
   "https://api.github.com/repos/jhuntwork/mere/releases/latest";
@@ -143,9 +154,99 @@ const ImportResultSchema = z.object({
   mereVersion: z.string(),
   mereRoot: z.string(),
   repository: z.string(),
+  archives: z.array(z.string()).optional(),
   success: z.boolean(),
   error: z.string().optional(),
 });
+
+const ImportOutputsArgs = z.object({
+  repository: z.union([
+    z.literal(""),
+    z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
+  ]).default("local").describe(
+    "Development repository name under the dedicated Mere root. Empty names " +
+      "a repository made for this run from runId.",
+  ),
+  runId: z.string().default("").describe(
+    "The workflow run id, used only to name the run's own repository when " +
+      "repository is empty.",
+  ),
+  archives: z.array(z.string().startsWith("/")).max(100).default([]).describe(
+    "Absolute paths of the package archives to import, each inside a build " +
+      "export directory of this root. Empty imports every archive in the " +
+      "root's outputs, which is wrong for a run-scoped repository.",
+  ),
+});
+
+const RemovedSchema = z.object({
+  category: z.string(),
+  path: z.string(),
+  bytes: z.number().int().nonnegative(),
+});
+
+const DiscardBuildArgs = z.object({
+  name: z.string().regex(/^[a-z0-9][a-z0-9._+-]*$/i),
+  version: z.string().regex(/^[A-Za-z0-9._+~-]+$/),
+  release: z.number().int().nonnegative(),
+  repository: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).describe(
+    "The repository the build was imported into. Only a run-scoped one " +
+      "(named run-...) is removed.",
+  ),
+});
+
+const DiscardResultSchema = z.object({
+  mereRoot: z.string(),
+  removed: z.array(RemovedSchema),
+  bytes: z.number().int().nonnegative(),
+  repositoryKept: z.boolean(),
+  schemaVersion: z.literal(1),
+});
+
+const GcArgs = z.object({
+  olderThanDays: z.number().int().min(1).max(3650).default(7).describe(
+    "Remove only state last changed more than this many days ago, so a " +
+      "build in progress is never touched.",
+  ),
+  apply: z.boolean().default(false).describe(
+    "Remove what is listed. Without it the method only reports.",
+  ),
+  cleanStore: z.boolean().default(false).describe(
+    "Also run `mere store clean`, which removes store objects no profile or " +
+      "pin references. Without apply it only reports what it would remove.",
+  ),
+});
+
+const GcResultSchema = z.object({
+  mereRoot: z.string(),
+  repoDir: z.string(),
+  apply: z.boolean(),
+  olderThanDays: z.number().int(),
+  items: z.array(z.object({
+    category: z.string(),
+    path: z.string(),
+    ageDays: z.number().int().nonnegative(),
+    bytes: z.number().int().nonnegative(),
+    removed: z.boolean(),
+    error: z.string().optional(),
+  })),
+  bytes: z.number().int().nonnegative(),
+  removedBytes: z.number().int().nonnegative(),
+  store: z.object({
+    dryRun: z.boolean(),
+    exitCode: z.number(),
+    output: z.string(),
+  }).optional(),
+  schemaVersion: z.literal(1),
+});
+
+/** The repository directory and Mere root a behavior works in. */
+function devPaths(globalArgs: { mereRoot: string }) {
+  const repoDir = Deno.env.get("SWAMP_REPO_DIR") || Deno.cwd();
+  return {
+    repoDir,
+    mereRoot: globalArgs.mereRoot || `${repoDir}/.swamp/mere-dev/root`,
+  };
+}
 
 /** Resolve the actual mere version when "latest" is requested. */
 async function resolveVersion(version: string): Promise<string> {
@@ -450,7 +551,7 @@ export function parseBlake3Output(output: string): string {
 /** Model definition for mere recipe development workflows. */
 export const model = {
   type: "@jeremy/mere-dev",
-  version: "2026.11.13.5",
+  version: "2026.12.14.1",
   description:
     "Mere recipe development workflow: build recipes, hash sources, and read build logs. " +
     "Invokes mere directly without a shell wrapper and supports local binary overrides.",
@@ -521,6 +622,14 @@ export const model = {
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
     },
+    {
+      toVersion: "2026.12.14.1",
+      description:
+        "importOutputs can import only the named archives into a repository made for one run, and discardBuild and gc remove the state a build leaves in the Mere root. Global arguments unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
   ],
 
   resources: {
@@ -557,6 +666,19 @@ export const model = {
     "import-result": {
       description: "Development repository import result",
       schema: ImportResultSchema,
+      lifetime: "infinite" as const,
+      garbageCollection: 20,
+    },
+    "discard-result": {
+      description: "What discardBuild removed from the Mere root",
+      schema: DiscardResultSchema,
+      lifetime: "infinite" as const,
+      garbageCollection: 20,
+    },
+    "gc-result": {
+      description:
+        "What gc found, and removed, in the Mere root and repository",
+      schema: GcResultSchema,
       lifetime: "infinite" as const,
       garbageCollection: 20,
     },
@@ -731,16 +853,23 @@ export const model = {
     },
     importOutputs: {
       description:
-        "Import the dedicated root's built package archives into a named local development repository, signed with the development key. Records the result, then fails if the import failed.",
-      arguments: z.object({
-        repository: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
-          .default("local").describe(
-            "Development repository name under the dedicated Mere root",
-          ),
-      }),
+        "Import built package archives into a named development repository, signed with the development key. With archives, only those are imported; with an empty repository and a runId, they go into a repository made for this run, so a candidate repository never holds other builds. Records the result, then fails if the import failed.",
+      arguments: ImportOutputsArgs,
       // deno-lint-ignore no-explicit-any
       execute: async (args: Record<string, unknown>, context: any) => {
-        const { repository } = args as { repository: string };
+        const { repository: requested, runId, archives } = ImportOutputsArgs
+          .parse(
+            args,
+          );
+        const repository = requested === ""
+          ? runRepositoryName(runId)
+          : requested;
+        const perRun = repository.startsWith(RUN_REPOSITORY_PREFIX);
+        if (perRun && archives.length === 0) {
+          throw new Error(
+            "a run-scoped repository imports only the build's own archives; pass archives",
+          );
+        }
         const start = performance.now();
         const { mereRoot, mereBinary, version } = await setup(
           context.globalArgs,
@@ -748,9 +877,21 @@ export const model = {
           context.signal,
         );
         await requireDevelopmentSigningKey(mereBinary);
+        await assertOutputArchives(mereRoot, archives);
+        // A run-scoped repository starts empty, so a retry of the same run
+        // cannot leave an earlier attempt's package beside the new one.
+        if (perRun) await discardTree(repositoryDir(mereRoot, repository));
         await removeLegacyRepositoryConfig(mereRoot, repository);
         const output = await runCommand(mereBinary, {
-          args: ["--root", mereRoot, "dev", "import", repository, "--force"],
+          args: [
+            "--root",
+            mereRoot,
+            "dev",
+            "import",
+            repository,
+            ...archives,
+            "--force",
+          ],
           stdout: "piped",
           stderr: "piped",
         }, context.signal);
@@ -771,6 +912,7 @@ export const model = {
             mereVersion: version,
             mereRoot,
             repository,
+            ...(archives.length ? { archives } : {}),
             success: output.success,
           },
         );
@@ -782,6 +924,174 @@ export const model = {
                   new TextDecoder().decode(output.stdout),
               )
             }`,
+          );
+        }
+        return { dataHandles: [handle] };
+      },
+    },
+    discardBuild: {
+      description:
+        "Remove what one recipe build left in the dedicated Mere root: its export directory, its build workspaces (kept when a build fails), and its run-scoped repository. Never touches the store, the cache, profiles or any other recipe. Run it once the build's packages have been tested.",
+      arguments: DiscardBuildArgs,
+      // deno-lint-ignore no-explicit-any
+      execute: async (args: Record<string, unknown>, context: any) => {
+        const { name, version, release, repository } = DiscardBuildArgs.parse(
+          args,
+        );
+        const { mereRoot } = devPaths(context.globalArgs);
+        const dev = join(mereRoot, "mere", "dev");
+        const tuple = escapeRegExp(`${name}-${version}-${release}`);
+        const perRun = repository.startsWith(RUN_REPOSITORY_PREFIX);
+        const areas: [string, string, RegExp][] = [
+          ["build-output", join(dev, "outputs"), new RegExp(`^${tuple}-\\w+$`)],
+          [
+            "build-workspace",
+            join(dev, "build"),
+            new RegExp(`^${tuple}-[0-9a-f]{8,}$`),
+          ],
+          ...(perRun
+            ? [[
+              "run-repository",
+              join(dev, "repo"),
+              new RegExp(`^${escapeRegExp(repository)}$`),
+            ] as [string, string, RegExp]]
+            : []),
+        ];
+        const removed: z.infer<typeof RemovedSchema>[] = [];
+        for (const [category, parent, match] of areas) {
+          for (const entry of await childDirectories(parent, match)) {
+            const bytes = await treeBytes(entry.path, context.signal).catch(
+              () => 0,
+            );
+            await discardTree(entry.path);
+            removed.push({ category, path: entry.path, bytes });
+          }
+        }
+        const bytes = removed.reduce((sum, item) => sum + item.bytes, 0);
+        context.logger?.info(
+          "Removed {count} directories ({bytes} bytes) of the {tuple} build",
+          {
+            count: removed.length,
+            bytes,
+            tuple: `${name}-${version}-${release}`,
+          },
+        );
+        const handle = await context.writeResource(
+          "discard-result",
+          "discard-result",
+          {
+            mereRoot,
+            removed,
+            bytes,
+            repositoryKept: !perRun,
+            schemaVersion: 1,
+          },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
+    gc: {
+      description:
+        "Find, and with apply remove, state older than olderThanDays that builds left behind: build workspaces and export directories in the Mere root, run-scoped repositories, and the candidate-smoke and lifecycle run directories under .swamp/mere-dev. Reports only unless apply is set. With cleanStore it also runs `mere store clean`. It never removes the store's referenced objects, the cache, profiles, keys, configuration, or a repository not named run-....",
+      arguments: GcArgs,
+      // deno-lint-ignore no-explicit-any
+      execute: async (args: Record<string, unknown>, context: any) => {
+        const { olderThanDays, apply, cleanStore } = GcArgs.parse(args);
+        const { repoDir, mereRoot } = devPaths(context.globalArgs);
+        const dev = join(mereRoot, "mere", "dev");
+        const evidence = join(repoDir, ".swamp", "mere-dev");
+        const areas: [string, string, RegExp][] = [
+          ["build-workspace", join(dev, "build"), /^[^.]/],
+          ["build-output", join(dev, "outputs"), /^[^.]/],
+          ["run-repository", join(dev, "repo"), /^run-/],
+          ["smoke-run", join(evidence, "candidate-smoke"), /^run-/],
+          ["lifecycle-run", join(evidence, "lifecycle"), /^run-/],
+        ];
+        const items: z.infer<typeof GcResultSchema>["items"] = [];
+        for (const [category, parent, match] of areas) {
+          for (
+            const entry of await staleChildren(parent, match, olderThanDays)
+          ) {
+            const bytes = await treeBytes(entry.path, context.signal).catch(
+              () => 0,
+            );
+            const item: (typeof items)[number] = {
+              category,
+              path: entry.path,
+              ageDays: entry.ageDays,
+              bytes,
+              removed: false,
+            };
+            if (apply) {
+              try {
+                await discardTree(entry.path);
+                item.removed = true;
+              } catch (error) {
+                item.error = String(error).slice(0, 300);
+              }
+            }
+            items.push(item);
+          }
+        }
+        let store: z.infer<typeof GcResultSchema>["store"];
+        if (cleanStore) {
+          const { mereRoot: root, mereBinary } = await setup(
+            context.globalArgs,
+            context.logger,
+            context.signal,
+          );
+          const cleaned = await runBounded(
+            mereBinary,
+            ["--root", root, "store", "clean", ...(apply ? [] : ["--dry-run"])],
+            { signal: context.signal, timeoutMs: 30 * 60_000 },
+          );
+          store = {
+            dryRun: !apply,
+            exitCode: cleaned.exitCode,
+            output: truncate(
+              `${cleaned.stdout}${cleaned.stderr}`.trim(),
+              MAX_OUTPUT_BYTES,
+            ),
+          };
+        }
+        const bytes = items.reduce((sum, item) => sum + item.bytes, 0);
+        const removedBytes = items.reduce(
+          (sum, item) => sum + (item.removed ? item.bytes : 0),
+          0,
+        );
+        context.logger?.info(
+          "{mode}: {count} stale directories, {bytes} bytes, {removed} bytes removed",
+          {
+            mode: apply ? "gc" : "gc (report only)",
+            count: items.length,
+            bytes,
+            removed: removedBytes,
+          },
+        );
+        const handle = await context.writeResource("gc-result", "gc-result", {
+          mereRoot,
+          repoDir,
+          apply,
+          olderThanDays,
+          items,
+          bytes,
+          removedBytes,
+          ...(store ? { store } : {}),
+          schemaVersion: 1,
+        });
+        if (store && store.exitCode !== 0) {
+          throw new Error(
+            `mere store clean failed (exit ${store.exitCode}): ${
+              firstLine(store.output)
+            }`,
+          );
+        }
+        const failed = items.filter((item) => item.error);
+        if (failed.length) {
+          throw new Error(
+            `could not remove ${failed.length} of ${items.length} directories; first: ${
+              failed[0].path
+            }: ${failed[0].error}`,
           );
         }
         return { dataHandles: [handle] };

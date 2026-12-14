@@ -155,3 +155,102 @@ for (const workflow of WORKFLOWS) {
     assertEquals(delivery.includes("descriptionPolicy:"), false);
   });
 }
+
+interface LifecycleStep {
+  name: string;
+  allowFailure?: boolean;
+  dependsOn?: {
+    step?: string;
+    job?: string;
+    condition: { type: string; conditions?: { type: string }[] };
+  }[];
+  task: {
+    methodName?: string;
+    inputs?: Record<string, unknown>;
+  };
+}
+
+interface LifecycleWorkflow {
+  inputs: { properties: Record<string, { default?: unknown }> };
+  jobs: {
+    name: string;
+    dependsOn?: { job: string; condition: { type: string } }[];
+    steps: LifecycleStep[];
+  }[];
+}
+
+async function lifecycleWorkflow(file: string): Promise<LifecycleWorkflow> {
+  return parse(
+    await Deno.readTextFile(new URL(`./${file}`, import.meta.url)),
+  ) as LifecycleWorkflow;
+}
+
+Deno.test("recipe-bump gives each run its own repository, of only its own packages", async () => {
+  const workflow = await lifecycleWorkflow("recipe-bump.yaml");
+  assertEquals(workflow.inputs.properties.repository.default, "");
+  const steps = workflow.jobs.flatMap((job) => job.steps);
+  const named = (name: string) => steps.find((step) => step.name === name)!;
+  const importing = named("import-outputs").task.inputs!;
+  assertEquals(importing.repository, "${{ inputs.repository }}");
+  assertEquals(importing.runId, "${{ run.id }}");
+  assertEquals(
+    String(importing.archives).includes("attributes.outputs.map(o, o.path)"),
+    true,
+  );
+  const smoke = named("smoke-installed-packages").task.inputs!;
+  assertEquals(
+    String(smoke.repository).includes('specName == "import-result"'),
+    true,
+  );
+  assertEquals(String(smoke.repository).includes("tags.workflowRunId"), true);
+});
+
+Deno.test("recipe-bump removes a build's state once it is tested, and the worktree once delivered", async () => {
+  const workflow = await lifecycleWorkflow("recipe-bump.yaml");
+  const steps = workflow.jobs.flatMap((job) => job.steps);
+  const discard = steps.find((step) => step.name === "discard-build")!;
+  assertEquals(discard.task.methodName, "discardBuild");
+  assertEquals(discard.allowFailure, true);
+  assertEquals(discard.dependsOn!.length, 1);
+  assertEquals(discard.dependsOn![0].step, "smoke-installed-packages");
+  // It runs after a failed test as well, but not after a failed build, whose
+  // workspace is kept for diagnosis.
+  assertEquals(
+    discard.dependsOn![0].condition.conditions!.map((c) => c.type),
+    ["succeeded", "failed"],
+  );
+  const inputs = discard.task.inputs!;
+  for (const key of ["name", "version", "release"]) {
+    assertEquals(
+      String(inputs[key]).includes('specName == "build-result"'),
+      true,
+    );
+  }
+  assertEquals(
+    String(inputs.repository).includes('specName == "import-result"'),
+    true,
+  );
+
+  const cleanup = workflow.jobs.find((job) => job.name === "cleanup")!;
+  assertEquals(cleanup.dependsOn, [
+    { job: "deliver", condition: { type: "succeeded" } },
+  ]);
+  assertEquals(cleanup.steps.length, 1);
+  assertEquals(cleanup.steps[0].task.methodName, "cleanWorktree");
+  assertEquals(cleanup.steps[0].allowFailure, true);
+});
+
+Deno.test("recipe-gc only reports unless told to apply", async () => {
+  const workflow = await lifecycleWorkflow("recipe-gc.yaml");
+  assertEquals(workflow.inputs.properties.apply.default, false);
+  assertEquals(workflow.inputs.properties.cleanStore.default, false);
+  const steps = workflow.jobs.flatMap((job) => job.steps);
+  const gcs = steps.filter((step) => step.task.methodName === "gc");
+  assertEquals(gcs.map((step) => step.name), [
+    "worktrees-and-downloads",
+    "mere-root",
+  ]);
+  for (const step of gcs) {
+    assertEquals(step.task.inputs!.apply, "${{ inputs.apply }}");
+  }
+});

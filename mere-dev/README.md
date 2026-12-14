@@ -53,16 +53,24 @@ failure the failing phase and error line. `noCache` (default true) passes
 
 `validate` runs `mere dev validate` against a recipe without building it (same
 `recipe` and `checkoutPath` arguments as `build`). `importOutputs` explicitly
-signs and imports archives already produced in this workflow's dedicated root
-into its named local development repository. Together with `@jeremy/mere-shell`
-pointed at the same root, they support the Mere recipe contribution path without
-installing anything into the host profile.
+signs and imports archives from this workflow's dedicated root into a named
+development repository. Without `archives` it imports every archive in the
+root's outputs, which accumulate across builds; pass `archives` to import only
+what one build produced. Together with `@jeremy/mere-shell` pointed at the same
+root, they support the Mere recipe contribution path without installing anything
+into the host profile.
 
 ```sh
 swamp model method run mere-dev validate \
   --input recipe=extra/fd --input checkoutPath=/home/user/work/merelinux
 swamp model method run mere-dev importOutputs --input repository=local
 ```
+
+An empty `repository` with a `runId` and `archives` imports into a repository
+made for that run (`run-` and the first two groups of the run id). It starts
+empty, so a candidate repository never holds another build's packages.
+`discardBuild` removes what one build left in the root; see
+[State and cleanup](#state-and-cleanup).
 
 ### hash
 
@@ -323,9 +331,10 @@ artifacts and logs live under `.swamp/mere-dev/lifecycle/`.
 
 `recipe-bump` picks the target version (the newest in the recipe's current
 series unless you pass `version`), downloads and hashes the new sources, edits
-the recipe in a per-run worktree, validates, builds, imports the outputs into an
-isolated repository, tests the installed candidate, pauses for review notes,
-then hands the change to `@jeremy/mere-delivery/deliver-change`. Create a
+the recipe in a per-run worktree, validates, builds, imports the outputs into a
+repository made for the run, tests the installed candidate, removes the build's
+state from the Mere root, pauses for review notes, then hands the change to
+`@jeremy/mere-delivery/deliver-change` and removes the worktree. Create a
 `@jeremy/mere-dev` binding (`merelinux-recipe-validation`) and a
 `@jeremy/github-pr` binding (`merelinux-pr`).
 
@@ -371,6 +380,38 @@ unattended run, and the commit body is then only the upstream release link.
 `recipe-rebuild` increments a recipe's release number and rebuilds it; you must
 give a `reason`, which becomes the problem field in the structured pull-request
 context. The workflow supplies the rebuild rationale separately.
+
+## State and cleanup
+
+A workflow run leaves state in three places, and each has an owner and an end:
+
+| State                                                                                               | Made by                      | Removed                                                                                                                                        |
+| --------------------------------------------------------------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Run repository `dev/repo/run-*`, the build's export in `dev/outputs`, its workspaces in `dev/build` | `importOutputs`, `build`     | `discardBuild`, as soon as the build's packages are tested, pass or fail. A failed build is not reached, so its workspace stays for diagnosis. |
+| Per-run worktree `.swamp/mere/worktrees/bump-*` and its local branch                                | `recipe-bump`                | The `cleanup` job, once the pull request exists. The pushed branch is not affected.                                                            |
+| Smoke and lifecycle evidence under `.swamp/mere-dev/`, cached sources in `.swamp/mere/downloads`    | the smoke and bump workflows | `recipe-gc`, by age.                                                                                                                           |
+
+State a run did not remove, because it failed or was cancelled, is removed by
+`recipe-gc`. It reports by default and removes only with `apply`:
+
+```sh
+swamp workflow run @jeremy/mere-dev/recipe-gc
+swamp workflow run @jeremy/mere-dev/recipe-gc --input apply=true
+```
+
+It lists build workspaces, exports and run repositories in the Mere root and
+smoke and lifecycle run directories older than `olderThanDays` (7), worktrees
+older than `worktreesOlderThanDays` (14) that are registered and have no
+uncommitted changes, and cached sources older than `downloadsOlderThanDays`
+(30). It never removes a worktree's branch, a repository not named `run-...`,
+the store's referenced objects, the cache, profiles, keys or configuration.
+`cleanStore=true` also runs `mere store clean`, which removes store objects no
+profile or pin references; it reports only until `apply` is set. Each Mere root
+is cleaned through its own `@jeremy/mere-dev` binding, so run the `gc` method on
+every binding that has its own `mereRoot`.
+
+Run builds of the same recipe one at a time: `build` and `discardBuild` work on
+the recipe's export directory in the shared root.
 
 ## Packaged `merelinux-change` workflow
 

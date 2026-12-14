@@ -600,3 +600,119 @@ Deno.test("summarize puts the recorded notes in the PR body and ignores notes fo
     `${notes}\n\nRelease notes: https://example.test/notes`,
   );
 });
+
+Deno.test("gc removes old clean bump worktrees and old downloads, and reports what it leaves", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "mere-gc-" });
+  try {
+    const checkout = join(repo, ".swamp", "mere", "checkouts", "merelinux");
+    await Deno.mkdir(checkout, { recursive: true });
+    await git(checkout, "init", "-q", "-b", "main");
+    await Deno.writeTextFile(join(checkout, "README"), "x");
+    await git(checkout, "add", ".");
+    await git(checkout, "commit", "-q", "-m", "init");
+    const worktrees = join(repo, ".swamp", "mere", "worktrees");
+    await Deno.mkdir(worktrees, { recursive: true });
+    for (const name of ["bump-clean", "bump-dirty", "bump-recent"]) {
+      await git(
+        checkout,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        name,
+        join(worktrees, name),
+      );
+    }
+    await Deno.writeTextFile(join(worktrees, "bump-dirty", "edit"), "mine");
+    await Deno.mkdir(join(worktrees, "bump-unregistered"));
+    await Deno.mkdir(join(worktrees, "keep-me"));
+    const downloads = join(repo, ".swamp", "mere", "downloads");
+    await Deno.mkdir(downloads, { recursive: true });
+    await Deno.writeTextFile(join(downloads, "old"), "x".repeat(1024));
+    await Deno.writeTextFile(join(downloads, "new"), "x");
+    const ago = (days: number) => new Date(Date.now() - days * 86_400_000);
+    for (
+      const name of ["bump-clean", "bump-dirty", "bump-unregistered", "keep-me"]
+    ) await Deno.utime(join(worktrees, name), ago(30), ago(30));
+    await Deno.utime(join(downloads, "old"), ago(60), ago(60));
+
+    const written: { data: Record<string, unknown> }[] = [];
+    const ctx = {
+      repoDir: repo,
+      signal: new AbortController().signal,
+      definition: { name: "merelinux" },
+      globalArgs: model.globalArguments.parse({
+        checkoutPath: checkout,
+        ensureCheckout: false,
+      }),
+      writeResource: (
+        _spec: string,
+        name: string,
+        data: Record<string, unknown>,
+      ) => {
+        written.push({ data });
+        return Promise.resolve({ name });
+      },
+      readModelData: () => Promise.resolve([]),
+    };
+    const gc = (apply: boolean) =>
+      model.methods.gc.execute({
+        olderThanDays: 14,
+        downloadsOlderThanDays: 30,
+        apply,
+      }, ctx as never);
+    const exists = async (path: string) => {
+      try {
+        await Deno.stat(path);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const summary = () =>
+      (written.at(-1)!.data.items as {
+        path: string;
+        removed: boolean;
+        skipped?: string;
+      }[]).map((i) => [i.path.slice(repo.length + 1), i.removed, i.skipped])
+        .sort();
+
+    await gc(false);
+    assertEquals(summary(), [
+      [".swamp/mere/downloads/old", false, undefined],
+      [".swamp/mere/worktrees/bump-clean", false, undefined],
+      [
+        ".swamp/mere/worktrees/bump-dirty",
+        false,
+        "has uncommitted changes",
+      ],
+      [
+        ".swamp/mere/worktrees/bump-unregistered",
+        false,
+        "not a registered worktree of the shared checkout",
+      ],
+    ]);
+    assertEquals(await exists(join(worktrees, "bump-clean")), true);
+
+    await gc(true);
+    assertEquals(await exists(join(worktrees, "bump-clean")), false);
+    assertEquals(await exists(join(downloads, "old")), false);
+    for (
+      const kept of [
+        join(worktrees, "bump-dirty"),
+        join(worktrees, "bump-recent"),
+        join(worktrees, "bump-unregistered"),
+        join(worktrees, "keep-me"),
+        join(downloads, "new"),
+      ]
+    ) assertEquals(await exists(kept), true, kept);
+    // The branch of a removed worktree is kept, so no commit is lost.
+    await git(checkout, "rev-parse", "--verify", "refs/heads/bump-clean");
+    assertEquals(
+      (written.at(-1)!.data.removedBytes as number) >= 1024,
+      true,
+    );
+  } finally {
+    await Deno.remove(repo, { recursive: true });
+  }
+});

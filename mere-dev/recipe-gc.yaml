@@ -1,0 +1,96 @@
+id: bfcdfdca-dd86-4652-bb56-6b98378b42b0
+name: "@jeremy/mere-dev/recipe-gc"
+description: >-
+  Find, and with apply remove, the state recipe workflows leave behind: old
+  per-run worktrees and cached source archives, and the build workspaces,
+  export directories, run repositories and smoke evidence of the Mere root.
+  Reports only unless apply is set. It never removes a worktree with
+  uncommitted changes, the store's referenced objects, the cache, profiles or
+  keys. A root used through another binding needs its own run.
+tags: {}
+inputs:
+  properties:
+    recipeBinding:
+      type: string
+      default: merelinux
+      description: "@jeremy/mere-dev/recipes behavior whose worktrees and downloads to clean"
+    devBinding:
+      type: string
+      default: merelinux-recipe-validation
+      description: "@jeremy/mere-dev behavior whose Mere root and evidence to clean"
+    olderThanDays:
+      type: integer
+      minimum: 1
+      default: 7
+      description: Remove only state last changed more than this many days ago.
+    worktreesOlderThanDays:
+      type: integer
+      minimum: 1
+      default: 14
+      description: Remove only worktrees last changed more than this many days ago.
+    downloadsOlderThanDays:
+      type: integer
+      minimum: 1
+      default: 30
+      description: Remove only cached source archives last changed more than this many days ago.
+    cleanStore:
+      type: boolean
+      default: false
+      description: Also run `mere store clean` on the Mere root, which removes unreferenced store objects.
+    apply:
+      type: boolean
+      default: false
+      description: Remove what is listed. Without it the workflow only reports.
+jobs:
+  - name: gc
+    steps:
+      - name: check-bindings
+        description: Fail now if a binding is missing or has the wrong type
+        task:
+          type: behavior
+          behavior: ${{ inputs.recipeBinding }}
+          methodName: checkBindings
+          inputs:
+            bindings:
+              - name: ${{ inputs.recipeBinding }}
+                type: "@jeremy/mere-dev/recipes"
+              - name: ${{ inputs.devBinding }}
+                type: "@jeremy/mere-dev"
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+      - name: worktrees-and-downloads
+        description: Old bump worktrees and cached source archives
+        task:
+          type: behavior
+          behavior: ${{ inputs.recipeBinding }}
+          methodName: gc
+          inputs:
+            olderThanDays: ${{ inputs.worktreesOlderThanDays }}
+            downloadsOlderThanDays: ${{ inputs.downloadsOlderThanDays }}
+            apply: ${{ inputs.apply }}
+        dependsOn:
+          - step: check-bindings
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+      - name: mere-root
+        description: Build workspaces, exports, run repositories and smoke evidence
+        task:
+          type: behavior
+          behavior: ${{ inputs.devBinding }}
+          methodName: gc
+          inputs:
+            olderThanDays: ${{ inputs.olderThanDays }}
+            cleanStore: ${{ inputs.cleanStore }}
+            apply: ${{ inputs.apply }}
+        dependsOn:
+          - step: check-bindings
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+    dependsOn: []
+    weight: 0
+version: 1
