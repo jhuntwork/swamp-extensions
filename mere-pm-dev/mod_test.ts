@@ -670,6 +670,46 @@ Deno.test("a review packet refuses a candidate whose .git is not a directory", a
   }
 });
 
+Deno.test("a .git that cannot be read is reported as such, not as missing", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${dir}/.git`);
+    // Without search permission on the candidate, stat of .git fails with
+    // permission denied rather than not found.
+    await Deno.chmod(dir, 0o600);
+    // Root reads through any mode; there is nothing to show then.
+    if (await Deno.stat(`${dir}/.git`).then(() => true, () => false)) return;
+    await assertRejects(
+      () =>
+        writeReviewPacket(packetArgs(dir), {
+          writeResource: () => Promise.resolve({}),
+        }),
+      Error,
+      `could not inspect ${dir}/.git`,
+    );
+  } finally {
+    await Deno.chmod(dir, 0o700);
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("a review packet logs what it is about to write and what it wrote", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${dir}/.git`);
+    const messages: string[] = [];
+    await writeReviewPacket(packetArgs(dir), {
+      writeResource: () => Promise.resolve({}),
+      logger: { info: (message: string) => messages.push(message) },
+    });
+    assertEquals(messages.length, 2);
+    assertEquals(messages[0].startsWith("Writing a review patch"), true);
+    assertEquals(messages[1].startsWith("Wrote a {bytes}-byte"), true);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("review packet arguments need a full base commit and at least one allowed path", () => {
   const args = {
     sourcePath: "/src",
