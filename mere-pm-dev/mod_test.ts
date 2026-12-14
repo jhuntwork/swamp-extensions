@@ -234,22 +234,14 @@ Deno.test("packaged delivery workflow checks formatting before the test run", as
   assertEquals([...order].sort((a, b) => a - b), order);
 });
 
-Deno.test("packaged delivery workflow hands the commit and PR to mere-delivery", async () => {
+Deno.test("the check workflow reviews the change and pushes nothing", async () => {
   const text = await Deno.readTextFile(
     new URL("./mere-change.yaml", import.meta.url),
   );
-  assertEquals(
-    text.includes('workflowIdOrName: "@jeremy/mere-delivery/deliver-change"'),
-    true,
-  );
-  assertEquals(text.includes("maintainerContext:"), false);
-  assertEquals(text.includes("descriptionPolicy:"), false);
-  assertEquals(text.includes("rationale: ${{ inputs.rationale }}"), true);
-  assertEquals(text.includes("commitMessage:"), false);
-  assertEquals(text.includes("body: ${{ inputs.body }}"), false);
-  assertEquals(text.includes("issueAction: ${{ inputs.issueAction }}"), true);
-  assertEquals(text.includes("profile: mere\n"), true);
-  assertEquals(text.includes("repository: jhuntwork/mere\n"), true);
+  // Findings are read and fixed before anything reaches the repository:
+  // delivery is @jeremy/mere-change-deliver's, given this run's id.
+  assertEquals(text.includes("@jeremy/mere-delivery/deliver-change"), false);
+  assertEquals(text.includes("prModel"), false);
   assertEquals(text.includes("methodName: commit"), false);
   assertEquals(text.includes("methodName: push"), false);
   assertEquals(text.includes("changeKind"), true);
@@ -273,6 +265,116 @@ Deno.test("packaged delivery workflow hands the commit and PR to mere-delivery",
   assertEquals(text.includes("attributes.tags.workItem"), true);
   assertEquals(text.includes("tags.workflowRunId"), false);
   assertEquals(text.includes("size(data.query("), true);
+});
+
+type WorkflowStep = {
+  name: string;
+  guard?: string;
+  dependsOn?: { step: string }[];
+  task: {
+    type?: string;
+    expr?: string;
+    modelType?: string;
+    modelName?: string;
+    methodName?: string;
+    workflowIdOrName?: string;
+    inputs?: Record<string, unknown>;
+  };
+};
+
+async function deliverWorkflow() {
+  return parse(
+    await Deno.readTextFile(
+      new URL("./mere-change-deliver.yaml", import.meta.url),
+    ),
+  ) as {
+    name: string;
+    inputs: { required: string[] };
+    jobs: { steps: WorkflowStep[] }[];
+  };
+}
+
+Deno.test("the delivery workflow pushes only the patch a passing check run reviewed", async () => {
+  const workflow = await deliverWorkflow();
+  assertEquals(workflow.name, "@jeremy/mere-change-deliver");
+  assertEquals(workflow.inputs.required.includes("checkRun"), true);
+  const steps = workflow.jobs.flatMap((job) => job.steps);
+  // Each step waits for the one before, so nothing is delivered unless
+  // every gate before it passed.
+  for (const [i, step] of steps.entries()) {
+    if (i === 0) continue;
+    assertEquals(step.dependsOn?.[0].step, steps[i - 1].name);
+    assertEquals(step.guard, undefined);
+  }
+  assertEquals(steps.map((s) => s.name), [
+    "assert-check-run",
+    "assert-check-review",
+    "inspect-candidate-branch",
+    "assert-candidate-branch",
+    "change-diff",
+    "review-packet",
+    "assert-unchanged",
+    "deliver-change",
+  ]);
+  const step = (name: string) => steps.find((s) => s.name === name)!;
+
+  // The check run's results, not this run's: nothing is rebuilt.
+  const checked = String(step("assert-check-run").task.expr);
+  for (
+    const spec of [
+      "fmt-result",
+      "test-result",
+      "baseline-build-result",
+      "smoke-result",
+      "review-packet",
+    ]
+  ) {
+    assertEquals(
+      checked.includes(`"mere-pm-" + inputs.checkRun, "${spec}")`),
+      true,
+    );
+  }
+  assertEquals(checked.includes("attributes.baseSha == inputs.baseSha"), true);
+  assertEquals(
+    checked.includes("attributes.sourcePath == inputs.worktreePath"),
+    true,
+  );
+  const review = String(step("assert-check-review").task.expr);
+  assertEquals(
+    review.includes("attributes.tags.workItem == \"' + inputs.checkRun"),
+    true,
+  );
+  assertEquals(review.includes('verdict == "pass"'), true);
+
+  // The patch as it stands now must be the one the check run reviewed.
+  const unchanged = String(step("assert-unchanged").task.expr);
+  assertEquals(
+    unchanged.includes(
+      '"mere-pm-" + run.id, "review-packet")[0].attributes.sha256',
+    ),
+    true,
+  );
+  assertEquals(
+    unchanged.includes(
+      '"mere-pm-" + inputs.checkRun, "review-packet")[0].attributes.sha256',
+    ),
+    true,
+  );
+
+  const deliver = step("deliver-change").task;
+  assertEquals(
+    deliver.workflowIdOrName,
+    "@jeremy/mere-delivery/deliver-change",
+  );
+  assertEquals(deliver.inputs?.rationale, "${{ inputs.rationale }}");
+  assertEquals(deliver.inputs?.issueAction, "${{ inputs.issueAction }}");
+  assertEquals(deliver.inputs?.prBinding, "${{ inputs.prModel }}");
+  assertEquals(deliver.inputs?.profile, "mere");
+  assertEquals(deliver.inputs?.repository, "jhuntwork/mere");
+  assertEquals(
+    String(deliver.inputs?.checkDetail).includes("inputs.checkRun"),
+    true,
+  );
 });
 
 function fakeContext(
@@ -636,6 +738,8 @@ Deno.test("a review packet writes the patch inside .git and records what the rev
         patchPath,
         // Bytes, not characters: é is two.
         bytes: 39,
+        sha256:
+          "7aa6e487875aef0b4e612770220fa0bd1e03f77915a17f27ffcd3b91a191d59c",
         files: ["notes.txt", "src/x.zig"],
         outOfScope: ["notes.txt"],
       },
@@ -746,18 +850,22 @@ Deno.test("packaged delivery workflow hands the reviewer the review packet", asy
   const step = (name: string) => steps.find((s) => s.name === name)!;
   const skipRelease = '${{ inputs.changeKind == "version-release" }}';
 
+  const review = step("adversarial-review");
   const diff = step("change-diff");
   assertEquals(diff.task.modelType, "@swamp/git");
   assertEquals(diff.task.methodName, "worktree_diff");
   assertEquals(diff.task.inputs?.base, "${{ inputs.baseSha }}");
   assertEquals(diff.task.inputs?.repoPath, "${{ inputs.worktreePath }}");
   assertEquals(diff.dependsOn?.[0].step, "assert-smoke");
-  assertEquals(diff.guard, skipRelease);
+  // Even an unreviewed version-release change records its patch, which
+  // delivery compares with the candidate it pushes.
+  assertEquals(diff.guard, undefined);
 
   const packet = step("review-packet");
   assertEquals(packet.task.methodName, "reviewPacket");
   assertEquals(packet.dependsOn?.[0].step, "change-diff");
-  assertEquals(packet.guard, skipRelease);
+  assertEquals(packet.guard, undefined);
+  assertEquals(review.guard, skipRelease);
   assertEquals(
     String(packet.task.inputs?.patch).includes("attributes.raw"),
     true,
@@ -767,7 +875,6 @@ Deno.test("packaged delivery workflow hands the reviewer the review packet", asy
     "${{ inputs.allowedPaths }}",
   );
 
-  const review = step("adversarial-review");
   assertEquals(review.dependsOn?.[0].step, "review-packet");
   const prompt = String(review.task.inputs?.prompt);
   for (const field of ["patchPath", "bytes", "outOfScope"]) {

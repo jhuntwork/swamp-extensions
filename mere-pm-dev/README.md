@@ -122,19 +122,28 @@ portable baseline path; it does not publish an artifact or create a release.
 
 ## Mere delivery workflows
 
-This package distributes an explicit two-phase delivery path:
+This package distributes a three-step delivery path:
 
 1. `@jeremy/mere-change-prepare` clones `main`, creates a fresh branch at the
    supplied immutable `baseSha`, and stops. Implement the agreed scoped change
    in that isolated candidate.
 2. `@jeremy/mere-change` accepts that candidate, runs this model's format check,
    full test, portable baseline build, and `describe` smoke profile, writes the
-   whole change as a review packet, then runs an independent read-only
-   adversarial review of it through `mere-adversarial-reviewer`. Implementation changes must receive a passing
-   review before delivery; set `changeKind: version-release` only for a
-   version-release change that is intentionally exempt. The workflow stages only
-   `allowedPaths`, pushes a non-force branch, and creates and verifies a
-   same-repository pull request.
+   whole change as a review packet with its SHA-256, then runs an independent
+   read-only adversarial review of it through `mere-adversarial-reviewer`. It
+   pushes nothing. Read the review, fix what it finds and run it again until the
+   findings are dealt with. Set `changeKind: version-release` only for a
+   version-release change that is intentionally exempt from review.
+3. `@jeremy/mere-change-deliver` takes the id of the `@jeremy/mere-change` run
+   that checked the candidate. It confirms that run's checks and review passed
+   for this candidate and base, that the candidate's patch against the base
+   still has the SHA-256 that run reviewed, and only then stages `allowedPaths`,
+   pushes a non-force branch, and creates and verifies a same-repository pull
+   request. It rebuilds and reviews nothing; a candidate changed after its check
+   needs a new check run.
+
+The check run's id is the suffix of its model names, such as `mere-pm-<run id>`,
+and the id `swamp workflow run --json` reports.
 
 `@jeremy/mere-change` checks the title and rationale against the general commit
 message standard before it formats, tests, builds or reviews anything, so a
@@ -166,21 +175,23 @@ swamp behavior edit mere-adversarial-reviewer
 Use a provider and model available in the execution environment. The workflow
 never accepts an arbitrary reviewer binding, so callers cannot replace the
 read-only reviewer with an actor model through workflow inputs. The reviewer
-returns structured JSON and the workflow blocks delivery unless its verdict is
-`pass`.
+returns structured JSON and the check run fails unless its verdict is `pass`; a
+P2 or P3 finding still passes, which is why the check run stops for its findings
+to be read before delivery.
 
-The separation is functional, not an approval pause: it gives implementation a
-real candidate worktree while keeping the delivery run bound to its validation,
-commit, push, evidence, and PR operations. `@jeremy/mere-change-prepare` has no
+The split puts that reading between the review and the push: a finding is fixed
+in the candidate, not by amending an open pull request. Delivery stays bound to
+its evidence through the patch digest rather than by running in the same
+workflow. `@jeremy/mere-change-prepare` and `@jeremy/mere-change` have no
 commit, push, pull-request, or credential-bearing binding.
 
-Neither workflow carries credentials or local validation model instances.
+No workflow carries credentials or local validation model instances.
 `@jeremy/mere-change` does require the workspace's dedicated
 `mere-adversarial-reviewer` behavior, which must be configured as a read-only
-`@mgreten/cli-agent` instance before delivery. Each workflow creates a
-disposable `@jeremy/mere-pm-dev` validation model as needed. A workspace
-supplies only `prModel` to the delivery workflow: a vault-backed
-`@jeremy/github-pr` model bound to `jhuntwork/mere`.
+`@mgreten/cli-agent` instance. Each workflow creates a disposable
+`@jeremy/mere-pm-dev` validation model as needed. A workspace supplies only
+`prModel` to the delivery workflow: a vault-backed `@jeremy/github-pr` model
+bound to `jhuntwork/mere`.
 
 The delivery workflow derives the pull-request body from the commit message and
 requires an exact match, including an empty body. Put any review rationale in
@@ -188,8 +199,8 @@ the commit body; do not pass a separate PR description. Set `issueAction` to
 `fixes` when the commit body contains `Fixes #N` and the pull request should
 close the supplied issue; the default `reference` action never closes an issue.
 
-The pull request is the review gate. The delivery workflow does not merge,
-release, administer the repository, or edit a pull request. It is deliberately
-for a new branch from `main`; a follow-up to an already-open pull request
-remains a separate continuation task until that repeated need earns a second
-workflow.
+The pull request is where the maintainer reviews. The delivery workflow does not
+merge, release, administer the repository, or edit a pull request. It is
+deliberately for a new branch from `main`; a follow-up to an already-open pull
+request remains a separate continuation task until that repeated need earns a
+second workflow.
