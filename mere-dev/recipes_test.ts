@@ -716,3 +716,80 @@ Deno.test("gc removes old clean bump worktrees and old downloads, and reports wh
     await Deno.remove(repo, { recursive: true });
   }
 });
+
+Deno.test("gc leaves a locked worktree and a worktree git cannot read, and still cleans the rest", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "mere-gc-" });
+  try {
+    const checkout = join(repo, ".swamp", "mere", "checkouts", "merelinux");
+    await Deno.mkdir(checkout, { recursive: true });
+    await git(checkout, "init", "-q", "-b", "main");
+    await Deno.writeTextFile(join(checkout, "README"), "x");
+    await git(checkout, "add", ".");
+    await git(checkout, "commit", "-q", "-m", "init");
+    const worktrees = join(repo, ".swamp", "mere", "worktrees");
+    await Deno.mkdir(worktrees, { recursive: true });
+    for (const name of ["bump-a-clean", "bump-b-locked", "bump-c-broken"]) {
+      await git(
+        checkout,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        name,
+        join(worktrees, name),
+      );
+    }
+    await git(checkout, "worktree", "lock", join(worktrees, "bump-b-locked"));
+    // Break the link from the worktree back to the checkout.
+    await Deno.remove(join(worktrees, "bump-c-broken", ".git"));
+    const old = new Date(Date.now() - 30 * 86_400_000);
+    for (const name of ["bump-a-clean", "bump-b-locked", "bump-c-broken"]) {
+      await Deno.utime(join(worktrees, name), old, old);
+    }
+    const written: { data: Record<string, unknown> }[] = [];
+    await model.methods.gc.execute({
+      olderThanDays: 14,
+      downloadsOlderThanDays: 30,
+      apply: true,
+    }, {
+      repoDir: repo,
+      signal: new AbortController().signal,
+      definition: { name: "merelinux" },
+      globalArgs: model.globalArguments.parse({
+        checkoutPath: checkout,
+        ensureCheckout: false,
+      }),
+      writeResource: (
+        _spec: string,
+        name: string,
+        data: Record<string, unknown>,
+      ) => {
+        written.push({ data });
+        return Promise.resolve({ name });
+      },
+      readModelData: () => Promise.resolve([]),
+    } as never);
+    const items = written[0].data.items as {
+      path: string;
+      removed: boolean;
+      skipped?: string;
+    }[];
+    const byName = (name: string) =>
+      items.find((item) => item.path.endsWith(name))!;
+    assertEquals(byName("bump-a-clean").removed, true);
+    assertEquals(byName("bump-b-locked").removed, false);
+    assertEquals(
+      String(byName("bump-b-locked").skipped).includes("lock"),
+      true,
+    );
+    assertEquals(byName("bump-c-broken").removed, false);
+    assertEquals(
+      byName("bump-c-broken").skipped !== undefined,
+      true,
+    );
+    await Deno.stat(join(worktrees, "bump-b-locked"));
+    await Deno.stat(join(worktrees, "bump-c-broken"));
+  } finally {
+    await Deno.remove(repo, { recursive: true });
+  }
+});

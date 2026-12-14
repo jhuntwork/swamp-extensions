@@ -697,21 +697,29 @@ export const model = {
           };
           if (!registered.has(entry.path)) {
             item.skipped = "not a registered worktree of the shared checkout";
-          } else if (
-            (await runCommand(
+          } else {
+            const status = await runCommand(
               "git",
               ["-C", entry.path, "status", "--porcelain"],
               { signal: context.signal, timeoutMs: 60_000 },
-            )).stdout.trim() !== ""
-          ) {
-            item.skipped = "has uncommitted changes";
-          } else if (apply) {
-            await runChecked(
-              "git",
-              ["-C", checkout, "worktree", "remove", entry.path],
-              { signal: context.signal, timeoutMs: 120_000 },
             );
-            item.removed = true;
+            if (status.exitCode !== 0) {
+              item.skipped = "git could not read its status";
+            } else if (status.stdout.trim() !== "") {
+              item.skipped = "has uncommitted changes";
+            } else if (apply) {
+              try {
+                await runChecked(
+                  "git",
+                  ["-C", checkout, "worktree", "remove", entry.path],
+                  { signal: context.signal, timeoutMs: 120_000 },
+                );
+                item.removed = true;
+              } catch (error) {
+                // A locked worktree is left, and the rest are still cleaned.
+                item.skipped = String(error).slice(0, 300);
+              }
+            }
           }
           items.push(item);
         }
@@ -740,8 +748,12 @@ export const model = {
               removed: false,
             };
             if (apply) {
-              await Deno.remove(path);
-              item.removed = true;
+              try {
+                await Deno.remove(path);
+                item.removed = true;
+              } catch (error) {
+                item.skipped = String(error).slice(0, 300);
+              }
             }
             items.push(item);
           }
