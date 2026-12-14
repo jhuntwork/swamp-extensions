@@ -1,14 +1,16 @@
-id: 29d815ec-61b9-4472-b17c-df785b8a9f88
+id: 73a610c5-b9e2-4086-bc14-da95b7719977
 autoResume: true
-name: "@jeremy/mere-dev/recipe-bump"
+name: "@jeremy/mere-evidence-delivery/recipe-bump"
 description: >-
   Bump one merelinux recipe: decide the target version, download and hash its
-  sources, edit the recipe in a per-run worktree, validate and build it with
-  mere, import the outputs into an isolated local repository, smoke-test the
-  installed candidate, write the PR text from data,
-  then hand the change to @jeremy/mere-delivery/deliver-change.
-  No model calls. Defaults to the newest stable release in the recipe's
-  current series; pass version to move to another.
+  sources, edit the recipe in a per-run worktree, pause for review notes, write
+  the PR text from data, then hand the committed change to
+  @jeremy/mere-evidence-delivery/recipe-attested-delivery. That workflow
+  validates and builds the exact tree once in a private root, runs the recipe's
+  declared QEMU smoke test, signs and publishes the lifecycle evidence that
+  merelinux's recipe/lifecycle-evidence check verifies, and opens the pull
+  request. No model calls. Defaults to the newest stable release in the
+  recipe's current series; pass version to move to another.
 tags: {}
 inputs:
   properties:
@@ -25,20 +27,19 @@ inputs:
     sourceBinding:
       type: string
       default: merelinux-upstream
-    devBinding:
-      type: string
-      default: merelinux-recipe-validation
-      description: "@jeremy/mere-dev behavior that validates, builds, and imports"
-    shellBinding:
-      type: string
-      default: merelinux-recipe-smoke
-      description: "@jeremy/mere-shell behavior sharing the dev root, used only without smoke.json"
     prBinding:
       type: string
       default: merelinux-pr
-    noCache:
-      type: boolean
-      default: true
+    signerBinding:
+      type: string
+      default: merelinux-lifecycle-signer
+      description: "@dataverket/cosign/signer behavior holding the attestation key"
+    mereBinaryPath:
+      type: string
+      description: Absolute path of the approved static Mere binary, for example .swamp/mere-dev/bin/mere-<version>-linux-x86_64 under the repository.
+    cosignBinary:
+      type: string
+      description: Absolute path of the cosign binary used to verify the signed evidence before it is published.
     buildTimeoutMinutes:
       type: integer
       minimum: 1
@@ -49,10 +50,10 @@ inputs:
       type: boolean
       default: true
       description: >-
-        Pause after the smoke test so the agent can read the upstream
-        changelog in the source archive and record what a reviewer should
-        know, then put it in the PR body. Set false for unattended runs; the
-        PR then carries only the upstream release link.
+        Pause before the build so the agent can read the upstream changelog in
+        the source archive and record what a reviewer should know, then put it
+        in the PR body. Set false for unattended runs; the PR then carries only
+        the upstream release link.
     expectedAuthorEmail:
       type: string
       default: ""
@@ -61,43 +62,10 @@ inputs:
       type: boolean
       default: false
       description: Proceed for a recipe whose scripts spell out its version
-    repository:
-      type: string
-      default: ""
-      pattern: "^([A-Za-z0-9][A-Za-z0-9._-]{0,63})?$"
-      description: >-
-        Development repository receiving the build's packages. Empty, the
-        default, makes a repository for this run that holds only this build's
-        packages and is removed when the build has been tested. Name one only
-        to keep the packages in a shared repository.
-    smokeDependenciesPath:
-      type: string
-      default: ""
-      description: Optional signed public dependency snapshot for a declared QEMU smoke test.
-    smokePackages:
-      type: array
-      default: []
-      items:
-        type: string
-        minLength: 1
-      description: >-
-        Legacy fallback when no smoke.json exists. Include at least one
-        package this recipe builds, and whatever the command needs to run: the
-        profile has no shell or tools unless you list them. For core/inih:
-        ["inih-dev", "busybox", "pkgconf"].
-    smokeArgv:
-      type: array
-      default: []
-      items:
-        type: string
-        minLength: 1
-      description: >-
-        Legacy argv fallback when no smoke.json exists; no shell is used. It must be
-        able to fail if the package is broken. A command that always succeeds
-        (true, :, echo, test) is refused. A good check reads the version back:
-        ["pkg-config", "--modversion", "inih"] prints the bumped version.
   required:
     - recipe
+    - mereBinaryPath
+    - cosignBinary
 jobs:
   - name: prepare
     steps:
@@ -113,10 +81,10 @@ jobs:
                 type: "@jeremy/mere-dev/recipes"
               - name: ${{ inputs.sourceBinding }}
                 type: "@jeremy/mere-dev/source"
-              - name: ${{ inputs.devBinding }}
-                type: "@jeremy/mere-dev"
               - name: ${{ inputs.prBinding }}
                 type: "@jeremy/github-pr"
+              - name: ${{ inputs.signerBinding }}
+                type: "@dataverket/cosign/signer"
         dependsOn: []
         weight: 0
         allowFailure: false
@@ -150,7 +118,8 @@ jobs:
         allowFailure: false
     dependsOn: []
     weight: 0
-  - name: build
+  - name: edit
+    description: Edit the recipe in a per-run worktree. Nothing is built here; the attested delivery builds the committed tree once.
     steps:
       - name: workspace
         description: Paths for this bump; the worktree is named by the branch
@@ -215,116 +184,6 @@ jobs:
               type: succeeded
         weight: 0
         allowFailure: false
-      - name: preflight-smoke
-        description: Check smoke coverage before starting the expensive recipe build
-        task:
-          type: behavior
-          behavior: ${{ inputs.devBinding }}
-          methodName: preflightInstalledSmoke
-          inputs:
-            checkoutPath: ${{ data.latest(inputs.recipeBinding, "workspace").attributes.worktreePath }}
-            recipe: ${{ inputs.recipe }}
-            legacyPackages: ${{ inputs.smokePackages }}
-            legacyArgv: ${{ inputs.smokeArgv }}
-        dependsOn:
-          - step: set-version
-            condition:
-              type: succeeded
-        weight: 0
-        allowFailure: false
-      - name: validate
-        task:
-          type: behavior
-          behavior: ${{ inputs.devBinding }}
-          methodName: validate
-          inputs:
-            recipe: ${{ inputs.recipe }}
-            checkoutPath: ${{ data.latest(inputs.recipeBinding, "workspace").attributes.worktreePath }}
-        dependsOn:
-          - step: preflight-smoke
-            condition:
-              type: succeeded
-        weight: 0
-        allowFailure: false
-      - name: build
-        task:
-          type: behavior
-          behavior: ${{ inputs.devBinding }}
-          methodName: build
-          inputs:
-            recipe: ${{ inputs.recipe }}
-            checkoutPath: ${{ data.latest(inputs.recipeBinding, "workspace").attributes.worktreePath }}
-            noCache: ${{ inputs.noCache }}
-            timeoutMinutes: ${{ inputs.buildTimeoutMinutes }}
-        dependsOn:
-          - step: validate
-            condition:
-              type: succeeded
-        weight: 0
-        allowFailure: false
-      - name: import-outputs
-        description: Import this build's packages, and only them, into the repository for this run
-        task:
-          type: behavior
-          behavior: ${{ inputs.devBinding }}
-          methodName: importOutputs
-          inputs:
-            repository: ${{ inputs.repository }}
-            runId: ${{ run.id }}
-            archives: >-
-              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.outputs.map(o, o.path) }}
-        dependsOn:
-          - step: build
-            condition:
-              type: succeeded
-        weight: 0
-        allowFailure: false
-      - name: smoke-installed-packages
-        description: Test the imported candidate with its declaration, or the legacy argv fallback.
-        task:
-          type: workflow
-          workflowIdOrName: "@jeremy/mere-dev/recipe-installed-smoke"
-          inputs:
-            checkoutPath: ${{ data.latest(inputs.recipeBinding, "workspace").attributes.worktreePath }}
-            recipe: ${{ inputs.recipe }}
-            build: >-
-              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes }}
-            repository: >-
-              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "import-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.repository }}
-            dependenciesPath: ${{ inputs.smokeDependenciesPath }}
-            shellBinding: ${{ inputs.shellBinding }}
-            legacyPackages: ${{ inputs.smokePackages }}
-            legacyArgv: ${{ inputs.smokeArgv }}
-        dependsOn:
-          - step: import-outputs
-            condition:
-              type: succeeded
-        weight: 0
-        allowFailure: false
-      - name: discard-build
-        description: Remove this build's export, workspaces and run repository from the Mere root once its packages are tested, whether the test passed or failed. A failed build is not reached, so its workspace stays for diagnosis.
-        task:
-          type: behavior
-          behavior: ${{ inputs.devBinding }}
-          methodName: discardBuild
-          inputs:
-            name: >-
-              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.name }}
-            version: >-
-              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.version }}
-            release: >-
-              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.release }}
-            repository: >-
-              ${{ data.query('modelName == "' + inputs.devBinding + '" && specName == "import-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.repository }}
-        dependsOn:
-          - step: smoke-installed-packages
-            condition:
-              type: or
-              conditions:
-                - type: succeeded
-                - type: failed
-        weight: 0
-        allowFailure: true
     dependsOn:
       - job: prepare
         condition:
@@ -347,7 +206,9 @@ jobs:
             a reviewer needs: security fixes, regressions fixed in versions we
             have, and behavior or build changes. Each entry is copied from the
             changelog; the tool refuses any that is not in the file. Add no
-            commentary. Approve this step and resume the run.
+            commentary. Approve this step and resume the run. If the recipe
+            needs a change for the new version, make it now in the worktree;
+            the build that follows tests exactly what is there.
         dependsOn: []
         weight: 0
         allowFailure: false
@@ -360,7 +221,7 @@ jobs:
           inputs:
             recipe: ${{ inputs.recipe }}
             sourceBinding: ${{ inputs.sourceBinding }}
-            devBinding: ${{ inputs.devBinding }}
+            devBinding: ""
             runId: ${{ run.id }}
             requireReviewNotes: ${{ inputs.reviewNotes }}
         dependsOn:
@@ -373,29 +234,31 @@ jobs:
         weight: 0
         allowFailure: false
     dependsOn:
-      - job: build
+      - job: edit
         condition:
           type: succeeded
     weight: 0
   - name: deliver
+    description: Commit the change, build and test that exact tree once, sign and publish the evidence, then open the pull request
     steps:
-      - name: deliver-change
+      - name: attested-delivery
         task:
           type: workflow
-          workflowIdOrName: "@jeremy/mere-delivery/deliver-change"
+          workflowIdOrName: "@jeremy/mere-evidence-delivery/recipe-attested-delivery"
           inputs:
-            worktreePath: ${{ data.latest(inputs.recipeBinding, "workspace").attributes.worktreePath }}
+            checkoutPath: ${{ data.latest(inputs.recipeBinding, "workspace").attributes.worktreePath }}
+            recipe: ${{ inputs.recipe }}
             branch: ${{ data.latest(inputs.sourceBinding, "bump-" + inputs.recipe.split("/")[1]).attributes.branch }}
             baseSha: ${{ data.latest(inputs.recipeBinding, "change-" + inputs.recipe.split("/")[1]).attributes.baseCommit }}
             allowedPaths: ${{ [data.latest(inputs.recipeBinding, "change-" + inputs.recipe.split("/")[1]).attributes.path] }}
             title: ${{ data.latest(inputs.recipeBinding, "summary-" + inputs.recipe.split("/")[1]).attributes.title }}
             rationale: ${{ data.latest(inputs.recipeBinding, "summary-" + inputs.recipe.split("/")[1]).attributes.body }}
-            profile: merelinux
-            repository: jhuntwork/merelinux
+            mereBinaryPath: ${{ inputs.mereBinaryPath }}
+            cosignBinary: ${{ inputs.cosignBinary }}
+            signerBinding: ${{ inputs.signerBinding }}
             prBinding: ${{ inputs.prBinding }}
             expectedAuthorEmail: ${{ inputs.expectedAuthorEmail }}
-            checkName: recipe-validation
-            checkDetail: The recipe validated, built, imported, and passed its installed-package smoke test.
+            buildTimeoutMinutes: ${{ inputs.buildTimeoutMinutes }}
         dependsOn: []
         weight: 0
         allowFailure: false

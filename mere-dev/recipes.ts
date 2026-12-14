@@ -377,7 +377,7 @@ async function listRecipes(root: string): Promise<string[]> {
 /** Behavior that reads, validates, builds, and edits Merelinux recipes. */
 export const model = {
   type: "@jeremy/mere-dev/recipes",
-  version: "2026.12.14.1",
+  version: "2026.12.14.2",
   description:
     "Read, scan, edit, and summarize merelinux recipes. Running mere on them belongs to @jeremy/mere-dev.",
   upgrades: [{
@@ -422,6 +422,13 @@ export const model = {
     toVersion: "2026.12.14.1",
     description:
       "Add the gc method and its resource, which removes old per-run worktrees and cached source archives. Global arguments unchanged.",
+    upgradeAttributes: (
+      old: Record<string, unknown>,
+    ): Record<string, unknown> => old,
+  }, {
+    toVersion: "2026.12.14.2",
+    description:
+      "summarize no longer needs a build when devBinding is empty, so a bump can be summarized before it is built, and review notes wrap at 72 columns. Global arguments unchanged.",
     upgradeAttributes: (
       old: Record<string, unknown>,
     ): Record<string, unknown> => old,
@@ -913,16 +920,20 @@ export const model = {
     summarize: {
       description:
         "Write the title, commit message, PR body and labels for a bump from " +
-        "recorded data only (the change, the build, the bump plan and the " +
-        "dependents); no model call.",
+        "recorded data only (the change, the bump plan, the review notes and " +
+        "the dependents); no model call. With a devBinding it also requires " +
+        "that binding's latest build of the recipe to have succeeded.",
       kind: "read",
       arguments: z.object({
         recipe: z.string().regex(
           /^[a-z0-9][a-z0-9._+-]*\/[a-z0-9][a-z0-9._+-]*$/i,
         ),
         sourceBinding: z.string().min(1).default("merelinux-upstream"),
-        devBinding: z.string().min(1).default("merelinux-recipe-validation")
-          .describe("The @jeremy/mere-dev behavior that built the recipe"),
+        devBinding: z.string().default("merelinux-recipe-validation")
+          .describe(
+            "The @jeremy/mere-dev behavior that built the recipe. Empty skips " +
+              "the build check, for a bump that is built after this text is written.",
+          ),
         runId: z.string().min(1),
         requireReviewNotes: z.boolean().default(false).describe(
           "Fail when no review notes were recorded for this version, so a " +
@@ -952,18 +963,22 @@ export const model = {
           return found.attributes as Record<string, unknown>;
         };
         const change = await one(own, "change", `change-${name}`);
-        const build = await one(
-          args.devBinding,
-          "build-result",
-          "build-result",
-        );
-        if (build.recipe !== args.recipe) {
-          throw new Error(
-            `the latest build in ${args.devBinding} is for ${build.recipe}, not ${args.recipe}`,
+        if (args.devBinding !== "") {
+          const build = await one(
+            args.devBinding,
+            "build-result",
+            "build-result",
           );
+          if (build.recipe !== args.recipe) {
+            throw new Error(
+              `the latest build in ${args.devBinding} is for ${build.recipe}, not ${args.recipe}`,
+            );
+          }
+          if (!build.ok) {
+            throw new Error(`the build of ${name} did not succeed`);
+          }
         }
         const bump = await one(args.sourceBinding, "bump", `bump-${name}`);
-        if (!build.ok) throw new Error(`the build of ${name} did not succeed`);
         const recipes = (await context.readModelData(own, "recipe")).map((r) =>
           r.attributes as { name: string; depends: string[] }
         );
@@ -991,7 +1006,6 @@ export const model = {
           runId: args.runId,
           change: change as never,
           bump: bump as never,
-          build: build as never,
           dependents,
         });
         const handle = await context.writeResource(

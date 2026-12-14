@@ -134,4 +134,17 @@ jobs:
           inputs:
             path: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-statement").attributes.path }}
             bundle: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-statement").attributes.bundlePath }}
+      - name: discard-root
+        description: Remove the private build root, which the signed statement no longer needs; its archives were hashed into the statement
+        allowFailure: true
+        dependsOn:
+          - step: sign
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-evidence-" + run.id }}
+          methodName: discardLifecycleRoot
+          inputs:
+            workspace: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.workspace }}
 version: 1

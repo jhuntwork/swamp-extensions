@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@jeremy/mere-dev"
-version: "2026.12.14.1"
+version: "2026.12.14.2"
 description: >
   Everything for MereLinux recipes: scan the tree and look up upstream
   versions, bump or rebuild a recipe, and validate, build, and import it with
@@ -24,7 +24,6 @@ workflows:
   - recipe-candidate-smoke.yaml
   - recipe-candidate-validation.yaml
   - recipe-installed-smoke.yaml
-  - recipe-bump.yaml
   - recipe-rebuild.yaml
   - recipe-gc.yaml
 vaults: []

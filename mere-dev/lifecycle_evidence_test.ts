@@ -1,6 +1,11 @@
-import { assertEquals, assertThrows } from "jsr:@std/assert@1.0.19";
+import {
+  assertEquals,
+  assertRejects,
+  assertThrows,
+} from "jsr:@std/assert@1.0.19";
 import { createHash } from "node:crypto";
-import { lifecycleStatement } from "./lifecycle_evidence.ts";
+import { join } from "node:path";
+import { extension, lifecycleStatement } from "./lifecycle_evidence.ts";
 
 const hash = (data: string | Uint8Array) =>
   createHash("sha256").update(data).digest("hex");
@@ -117,4 +122,55 @@ Deno.test("no declaration records not-required without a fabricated smoke pass",
   const result = lifecycleStatement(fixture(false), "1".repeat(64));
   assertEquals(result.predicate.smoke, { status: "not-required" });
   assertEquals(result.predicate.build, "passed");
+});
+
+Deno.test("discardLifecycleRoot removes only the private root of a lifecycle run and keeps the signed files", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "lifecycle-discard-" });
+  try {
+    const parent = join(repo, ".swamp", "mere-dev", "lifecycle");
+    const workspace = join(parent, "run-Ab12Cd");
+    await Deno.mkdir(join(workspace, "root", "mere", "store", "locked"), {
+      recursive: true,
+    });
+    await Deno.writeTextFile(join(workspace, "root", "mere", "blob"), "x");
+    await Deno.chmod(join(workspace, "root", "mere", "store", "locked"), 0o500);
+    await Deno.writeTextFile(join(workspace, "statement.json"), "{}");
+    await Deno.writeTextFile(join(workspace, "bundle.json"), "{}");
+    const written: { spec: string; data: Record<string, unknown> }[] = [];
+    const ctx = {
+      repoDir: repo,
+      writeResource: (spec: string, _name: string, data: unknown) => {
+        written.push({ spec, data: data as Record<string, unknown> });
+        return Promise.resolve({ name: spec });
+      },
+    };
+    const discard = extension.methods[0].discardLifecycleRoot;
+    await discard.execute({ workspace }, ctx as never);
+    await assertRejects(() => Deno.stat(join(workspace, "root")));
+    assertEquals(
+      await Deno.readTextFile(join(workspace, "statement.json")),
+      "{}",
+    );
+    assertEquals(await Deno.readTextFile(join(workspace, "bundle.json")), "{}");
+    assertEquals(written[0].spec, "lifecycleCleanup");
+    // A second call is harmless.
+    await discard.execute({ workspace }, ctx as never);
+    for (
+      const bad of [
+        join(repo, "elsewhere"),
+        join(parent, "run-Ab12Cd", "root"),
+        join(parent, "keep-me"),
+        join(parent, "..", "lifecycle-x", "run-A"),
+        "/",
+      ]
+    ) {
+      await assertRejects(
+        () => discard.execute({ workspace: bad }, ctx as never),
+        Error,
+        "is not a lifecycle run workspace",
+      );
+    }
+  } finally {
+    await Deno.remove(repo, { recursive: true });
+  }
 });

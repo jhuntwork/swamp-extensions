@@ -27,11 +27,46 @@ pushes the detached evidence ref, and opens the PR only after confirming the
 local head and branch still match. Evidence publication is a non-force Git push
 to Mere Linux. The normal PR-open checks pick up the published evidence.
 
-The title and rationale are checked against the recipe commit message
-standard first, right after the scope checks. A message that reports the work
-instead of explaining why, or breaks the length and wrapping rules, fails in
-seconds and not after the build. `@jeremy/mere-delivery` holds the standard:
-see its `COMMIT_MESSAGES.md`, or call its `describeStandards` method.
+The title and rationale are checked against the recipe commit message standard
+first, right after the scope checks. A message that reports the work instead of
+explaining why, or breaks the length and wrapping rules, fails in seconds and
+not after the build. `@jeremy/mere-delivery` holds the standard: see its
+`COMMIT_MESSAGES.md`, or call its `describeStandards` method.
+
+## Bump a recipe
+
+`recipe-bump` picks the target version, downloads and hashes the new sources,
+edits the recipe in a per-run worktree, pauses for upstream review notes, writes
+the pull request text from recorded data, and hands the edit to
+`recipe-attested-delivery`. Nothing is built before that, so a bump costs one
+build, in a private root, of the exact tree that is committed and tested.
+
+```sh
+swamp workflow run @jeremy/mere-evidence-delivery/recipe-bump \
+  --input recipe=core/rsync --input version=3.5.2 \
+  --input mereBinaryPath=/absolute/static/mere \
+  --input cosignBinary=/absolute/cosign
+```
+
+It needs a `@jeremy/mere-dev/recipes` binding (`merelinux`), a
+`@jeremy/mere-dev/source` binding (`merelinux-upstream`), a `@jeremy/github-pr`
+binding (`merelinux-pr`) and the signer binding the delivery uses. A missing
+binding fails before anything is downloaded.
+
+The review pause comes before the build, so the recipe can still be changed for
+the new version: edit it in the worktree before approving. Whatever is in the
+worktree is what gets committed, built, smoke tested and signed. If the build
+fails, fix the recipe in the worktree and resume the run from the `deliver` job;
+the delivery commits the new state again. A recipe without a `smoke.json` is
+built and validated and its evidence records that no smoke test was required, so
+declare one in the same pull request to have the installed package tested.
+
+The evidence is verified against the policy on `origin/main`, which pins the
+workflow fingerprint of `@jeremy/mere-dev`. After a new `@jeremy/mere-dev`
+release, merge the policy approval for its fingerprint first; until then the
+publish step rejects the evidence.
+
+The worktree and its local branch are removed once the pull request exists.
 
 ## Publish or retry evidence for an open PR
 

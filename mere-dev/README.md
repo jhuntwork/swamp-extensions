@@ -8,8 +8,8 @@ Everything for working on MereLinux recipes. One extension, three behaviors:
 | `@jeremy/mere-dev/recipes` | Reads the recipe tree: `scan`, `read`, and the edits a version bump needs (`setVersion`, `bumpRelease`, `workspace`, `cleanWorktree`, `dependents`, `recordReviewNotes`, `summarize`). It never runs `mere`. |
 | `@jeremy/mere-dev/source`  | Looks up the newest upstream version of each recipe (GitHub tags and releases, then Anitya), and downloads and hashes sources for a bump.                                                                    |
 
-`recipe-scan` reports upstream drift. `recipe-bump`, `recipe-rebuild`, and
-`merelinux-change` hand implementation-ready changes to `@jeremy/mere-delivery`.
+`recipe-scan` reports upstream drift. `recipe-rebuild` and `merelinux-change`
+hand implementation-ready changes to `@jeremy/mere-delivery`.
 `recipe-candidate-smoke` tests a signed release candidate without delivering it.
 
 The delivery workflows prefer a recipe's installed-package QEMU smoke
@@ -329,67 +329,50 @@ artifacts and logs live under `.swamp/mere-dev/lifecycle/`.
 
 ## Bumping and rebuilding
 
-`recipe-bump` picks the target version (the newest in the recipe's current
-series unless you pass `version`), downloads and hashes the new sources, edits
-the recipe in a per-run worktree, validates, builds, imports the outputs into a
-repository made for the run, tests the installed candidate, removes the build's
-state from the Mere root, pauses for review notes, then hands the change to
-`@jeremy/mere-delivery/deliver-change` and removes the worktree. Create a
-`@jeremy/mere-dev` binding (`merelinux-recipe-validation`) and a
-`@jeremy/github-pr` binding (`merelinux-pr`).
+`recipe-bump` lives in `@jeremy/mere-evidence-delivery`, because it hands the
+bump to that package's attested delivery, which builds the committed tree once
+and publishes signed lifecycle evidence. This package keeps what a bump is made
+of: `scanLatest` and `prepareBump` pick the target and hash the sources,
+`setVersion` edits the recipe in a per-run worktree, `recordReviewNotes` and
+`summarize` write the pull request text, and `cleanWorktree` removes the
+worktree.
 
-`recipe-bump` and `merelinux-change` call `recipe-installed-smoke` with the
-build record from the current run. If `smoke.json` is present, QEMU tests the
-imported archive matching that build's SHA-256, without rebuilding it. The QEMU
-check requires Linux x86_64 and a static Mere binary; use
-`smokeDependenciesPath` to replay a saved snapshot instead of resolving against
-the current public repository. A missing dependency or invalid declaration fails
-the check rather than falling back to another test.
-
-Without `smoke.json`, supply the legacy package list and exact argv and bind
-`@jeremy/mere-shell` to the same Mere root and version. The package list must
-include an output of the current build. `recipe-bump` preflights this coverage
-immediately after editing the worktree, before validation or the expensive
-build; it rejects an empty command, commands such as `true` or `echo`, and
-package lists that contain none of the recipe's declared outputs. `recipe-bump`
-calls that list `smokePackages`; `merelinux-change` calls it `packages`. Both
-use `smokeArgv`. For example, a smoke test of a development package can check
-its pkg-config metadata:
-
-```sh
-swamp workflow run @jeremy/mere-dev/recipe-bump \
-  --input recipe=core/inih \
-  --input 'smokePackages:json=["inih-dev","pkgconf"]' \
-  --input 'smokeArgv:json=["pkg-config","--modversion","inih"]'
-```
-
-After the smoke test, `recipe-bump` suspends at `approve-review-notes`. Whoever
-is driving the run reads the upstream changelog in the source archive (under
+`recordReviewNotes` takes the file's path in the source archive (under
 `.swamp/mere/downloads`, named by the `blake3After` of the recorded change) and
-runs `recordReviewNotes` with the file's path in the archive and the entries a
-reviewer needs. Each entry is a quote with the release it comes from. The method
-extracts the file from the archive the build used and refuses an entry that is
+the entries a reviewer needs. Each entry is a quote with the release it comes
+from. The method extracts the file from the archive and refuses an entry that is
 not in it, comparing with whitespace collapsed and nothing else, so a reworded
 entry fails. It also refuses an entry with an `@mention`, a `#number` or a code
 fence, which would notify a stranger or link an unrelated issue. `summarize`
-puts the entries, grouped by release, into the commit body followed by the
-release link, and records the same text as upstream `maintainerContext`. Approve
-the step and resume the run. `--input reviewNotes=false` skips the pause for an
-unattended run, and the commit body is then only the upstream release link.
+puts the entries, grouped by release and wrapped at 72 columns, into the commit
+body followed by the release link, and records the same text as upstream
+`maintainerContext`. With `devBinding` empty it needs no build, so a bump can be
+summarized before it is built.
 
 `recipe-rebuild` increments a recipe's release number and rebuilds it; you must
 give a `reason`, which becomes the problem field in the structured pull-request
 context. The workflow supplies the rebuild rationale separately.
 
+`merelinux-change` calls `recipe-installed-smoke` with the build record from the
+current run. If `smoke.json` is present, QEMU tests the imported archive
+matching that build's SHA-256, without rebuilding it. The QEMU check requires
+Linux x86_64 and a static Mere binary; use `smokeDependenciesPath` to replay a
+saved snapshot instead of resolving against the current public repository. A
+missing dependency or invalid declaration fails the check rather than falling
+back to another test. Without `smoke.json`, supply the legacy package list
+(`packages`) and exact argv (`smokeArgv`) and bind `@jeremy/mere-shell` to the
+same Mere root and version. The package list must include an output of the
+current build.
+
 ## State and cleanup
 
 A workflow run leaves state in three places, and each has an owner and an end:
 
-| State                                                                                               | Made by                      | Removed                                                                                                                                        |
-| --------------------------------------------------------------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Run repository `dev/repo/run-*`, the build's export in `dev/outputs`, its workspaces in `dev/build` | `importOutputs`, `build`     | `discardBuild`, as soon as the build's packages are tested, pass or fail. A failed build is not reached, so its workspace stays for diagnosis. |
-| Per-run worktree `.swamp/mere/worktrees/bump-*` and its local branch                                | `recipe-bump`                | The `cleanup` job, once the pull request exists. The pushed branch is not affected.                                                            |
-| Smoke and lifecycle evidence under `.swamp/mere-dev/`, cached sources in `.swamp/mere/downloads`    | the smoke and bump workflows | `recipe-gc`, by age.                                                                                                                           |
+| State                                                                                               | Made by                                             | Removed                                                                                                                                        |
+| --------------------------------------------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Run repository `dev/repo/run-*`, the build's export in `dev/outputs`, its workspaces in `dev/build` | `importOutputs`, `build`                            | `discardBuild`, as soon as the build's packages are tested, pass or fail. A failed build is not reached, so its workspace stays for diagnosis. |
+| Per-run worktree `.swamp/mere/worktrees/bump-*` and its local branch                                | `recipe-bump` (in `@jeremy/mere-evidence-delivery`) | The `cleanup` job, once the pull request exists. The pushed branch is not affected.                                                            |
+| Smoke and lifecycle evidence under `.swamp/mere-dev/`, cached sources in `.swamp/mere/downloads`    | the smoke and bump workflows                        | `recipe-gc`, by age. A signed lifecycle run's private build root is removed as soon as its statement is signed.                                |
 
 State a run did not remove, because it failed or was cancelled, is removed by
 `recipe-gc`. It reports by default and removes only with `apply`:

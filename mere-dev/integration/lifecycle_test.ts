@@ -5,7 +5,7 @@ import { join } from "node:path";
 Deno.test("the lifecycle workflows validate on the real engine", async () => {
   const repo = await createRepo();
   try {
-    for (const name of ["recipe-bump", "recipe-gc"]) {
+    for (const name of ["recipe-gc", "recipe-rebuild"]) {
       const result = await repo.json([
         "workflow",
         "validate",
