@@ -597,7 +597,24 @@ export async function writeReviewPacket(
   args: z.infer<typeof ReviewPacketArgsSchema>,
   context: Pick<ModelContext, "writeResource" | "logger">,
 ) {
-  const gitDir = await Deno.stat(`${args.sourcePath}/.git`).catch(() => null);
+  context.logger?.info(
+    "Writing a review patch of {count} files against {baseSha} in {sourcePath}",
+    {
+      count: new Set(args.files).size,
+      baseSha: args.baseSha,
+      sourcePath: args.sourcePath,
+    },
+  );
+  // Only a missing .git means "not a clone"; any other failure to read it,
+  // such as permission denied, is reported as itself.
+  const gitDir = await Deno.stat(`${args.sourcePath}/.git`).catch((error) => {
+    if (error instanceof Deno.errors.NotFound) return null;
+    throw new Error(
+      `could not inspect ${args.sourcePath}/.git: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  });
   if (!gitDir?.isDirectory) {
     throw new Error(
       `${args.sourcePath}/.git is not a directory; the candidate must be a clone, as @jeremy/mere-change-prepare makes`,
