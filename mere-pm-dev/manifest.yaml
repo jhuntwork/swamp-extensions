@@ -1,12 +1,13 @@
 manifestVersion: 1
 name: "@jeremy/mere-pm-dev"
-version: "2026.12.11.1"
+version: "2026.12.13.1"
 description: >
   Build and validate the Mere package-manager source tree through fixed Zig
   commands run inside a @jeremy/mere-shell namespace, so no host Zig is needed.
-  Delivery workflows separate commit/PR rationale from validation evidence and
-  use explicit issue-closing actions. Does not build recipes, publish artifacts,
-  or provide credentials.
+  Delivery workflows separate commit/PR rationale from validation evidence,
+  hand the read-only adversarial reviewer the whole change as a patch file,
+  and use explicit issue-closing actions. Does not build recipes, publish
+  artifacts, or provide credentials.
 repository: "https://github.com/jhuntwork/swamp-extensions"
 license: MIT
 paths:

@@ -11,10 +11,13 @@ import {
   fixedArgv,
   minimumZigVersion,
   model,
+  outOfScope,
   parseZigTestOutput,
   resultIdentity,
+  REVIEW_PATCH_RELATIVE_PATH,
   runInShell,
   truncate,
+  writeReviewPacket,
   zigMismatch,
 } from "./mod.ts";
 
@@ -222,6 +225,8 @@ Deno.test("packaged delivery workflow checks formatting before the test run", as
     "methodName: test",
     "methodName: releaseBuild",
     "methodName: smoke",
+    "methodName: worktree_diff",
+    "methodName: reviewPacket",
     'workflowIdOrName: "@atalanta/external-reviewer/external-review-findings"',
   ]
     .map((needle) => text.indexOf(needle));
@@ -575,4 +580,161 @@ Deno.test("packaged delivery workflow checks the message before any build, test 
   assertEquals(title.description?.includes("50"), true);
   assertEquals(title.description?.includes("describeStandards"), true);
   assertEquals(rationale.description?.includes("72"), true);
+});
+
+Deno.test("files outside the allowed paths are out of scope; an allowed directory covers what is below it", () => {
+  assertEquals(
+    outOfScope(
+      [
+        "src/main.zig",
+        "src/cli/pager.zig",
+        "src/clix.zig",
+        "docs/notes.md",
+        "docs/notes.md",
+        "build.zig",
+      ],
+      ["src/main.zig", "src/cli/", "build.zig"],
+    ),
+    ["docs/notes.md", "src/clix.zig"],
+  );
+  assertEquals(outOfScope(["a", "b"], ["a", "b"]), []);
+});
+
+function packetArgs(sourcePath: string) {
+  return model.methods.reviewPacket.arguments.parse({
+    sourcePath,
+    baseSha: "a".repeat(40),
+    patch: "diff --git a/src/x.zig b/src/x.zig\n+é\n",
+    files: ["src/x.zig", "notes.txt"],
+    allowedPaths: ["src"],
+  });
+}
+
+Deno.test("a review packet writes the patch inside .git and records what the reviewer needs", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${dir}/.git`);
+    const written: unknown[][] = [];
+    const result = await writeReviewPacket(packetArgs(dir), {
+      writeResource: (...args: unknown[]) => {
+        written.push(args);
+        return Promise.resolve({ handle: true });
+      },
+    });
+    assertEquals(result, { dataHandles: [{ handle: true }] });
+    const patchPath = `${dir}/${REVIEW_PATCH_RELATIVE_PATH}`;
+    assertEquals(
+      await Deno.readTextFile(patchPath),
+      "diff --git a/src/x.zig b/src/x.zig\n+é\n",
+    );
+    assertEquals(written, [[
+      "review-packet",
+      "review-packet",
+      {
+        sourcePath: dir,
+        baseSha: "a".repeat(40),
+        patchPath,
+        // Bytes, not characters: é is two.
+        bytes: 39,
+        files: ["notes.txt", "src/x.zig"],
+        outOfScope: ["notes.txt"],
+      },
+    ]]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("a review packet refuses a candidate whose .git is not a directory", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const context = { writeResource: () => Promise.resolve({}) };
+    await assertRejects(
+      () => writeReviewPacket(packetArgs(dir), context),
+      Error,
+      ".git is not a directory",
+    );
+    // A linked worktree's .git is a file.
+    await Deno.writeTextFile(`${dir}/.git`, "gitdir: /elsewhere\n");
+    await assertRejects(
+      () => writeReviewPacket(packetArgs(dir), context),
+      Error,
+      ".git is not a directory",
+    );
+    assertEquals(
+      await Deno.readTextFile(`${dir}/.git`),
+      "gitdir: /elsewhere\n",
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("review packet arguments need a full base commit and at least one allowed path", () => {
+  const args = {
+    sourcePath: "/src",
+    baseSha: "a".repeat(40),
+    patch: "",
+    files: [],
+    allowedPaths: ["src"],
+  };
+  const schema = model.methods.reviewPacket.arguments;
+  assertEquals(schema.parse(args).baseSha, "a".repeat(40));
+  assertThrows(() => schema.parse({ ...args, baseSha: "abc1234" }));
+  assertThrows(() => schema.parse({ ...args, allowedPaths: [] }));
+  assertThrows(() => schema.parse({ ...args, sourcePath: "src" }));
+});
+
+Deno.test("packaged delivery workflow hands the reviewer the review packet", async () => {
+  const workflow = parse(
+    await Deno.readTextFile(new URL("./mere-change.yaml", import.meta.url)),
+  ) as {
+    jobs: {
+      steps: {
+        name: string;
+        guard?: string;
+        dependsOn?: { step: string }[];
+        task: {
+          modelType?: string;
+          methodName?: string;
+          inputs?: Record<string, unknown>;
+        };
+      }[];
+    }[];
+  };
+  const steps = workflow.jobs.flatMap((job) => job.steps);
+  const step = (name: string) => steps.find((s) => s.name === name)!;
+  const skipRelease = '${{ inputs.changeKind == "version-release" }}';
+
+  const diff = step("change-diff");
+  assertEquals(diff.task.modelType, "@swamp/git");
+  assertEquals(diff.task.methodName, "worktree_diff");
+  assertEquals(diff.task.inputs?.base, "${{ inputs.baseSha }}");
+  assertEquals(diff.task.inputs?.repoPath, "${{ inputs.worktreePath }}");
+  assertEquals(diff.dependsOn?.[0].step, "assert-smoke");
+  assertEquals(diff.guard, skipRelease);
+
+  const packet = step("review-packet");
+  assertEquals(packet.task.methodName, "reviewPacket");
+  assertEquals(packet.dependsOn?.[0].step, "change-diff");
+  assertEquals(packet.guard, skipRelease);
+  assertEquals(
+    String(packet.task.inputs?.patch).includes("attributes.raw"),
+    true,
+  );
+  assertEquals(
+    packet.task.inputs?.allowedPaths,
+    "${{ inputs.allowedPaths }}",
+  );
+
+  const review = step("adversarial-review");
+  assertEquals(review.dependsOn?.[0].step, "review-packet");
+  const prompt = String(review.task.inputs?.prompt);
+  for (const field of ["patchPath", "bytes", "outOfScope"]) {
+    assertEquals(
+      prompt.includes(`"review-packet")[0].attributes.${field}`),
+      true,
+    );
+  }
+  assertEquals(prompt.includes("cannot run commands"), true);
 });
