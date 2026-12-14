@@ -198,3 +198,31 @@ Deno.test("recipe-gc only reports unless told to apply", async () => {
     assertEquals(step.task.inputs!.apply, "${{ inputs.apply }}");
   }
 });
+
+Deno.test("merelinux-change gives each run its own repository and removes the build once it is tested", async () => {
+  const workflow = await lifecycleWorkflow("merelinux-change.yaml");
+  const steps = workflow.jobs.flatMap((job) => job.steps);
+  const imported = steps.find((step) => step.name === "import-outputs")!;
+  assertEquals(imported.task.inputs?.runId, "${{ run.id }}");
+  assertEquals(
+    String(imported.task.inputs?.archives).includes("outputs.map(o, o.path)"),
+    true,
+  );
+  const smoke = steps.find((step) => step.name === "smoke-installed-packages")!;
+  assertEquals(
+    String(smoke.task.inputs?.repository).includes(
+      'specName == "import-result"',
+    ),
+    true,
+  );
+  const discard = steps.find((step) => step.name === "discard-build")!;
+  assertEquals(discard.task.methodName, "discardBuild");
+  assertEquals(discard.allowFailure, true);
+  assertEquals(discard.dependsOn?.[0].step, "smoke-installed-packages");
+  assertEquals(
+    String(discard.task.inputs?.repository).includes(
+      'specName == "import-result"',
+    ),
+    true,
+  );
+});

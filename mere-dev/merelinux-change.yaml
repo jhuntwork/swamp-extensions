@@ -48,9 +48,12 @@ inputs:
       description: Repository-relative recipe.kdl to validate and build.
     repository:
       type: string
-      minLength: 1
-      default: local
-      description: Local development repository populated by the built outputs.
+      default: ""
+      description: >-
+        Development repository receiving the build's packages. Empty, the
+        default, makes a repository for this run that holds only this build's
+        packages, which the declared QEMU smoke test requires. Name one only
+        to keep the packages in a shared repository.
     buildTimeoutMinutes:
       type: integer
       minimum: 1
@@ -259,6 +262,9 @@ jobs:
           methodName: importOutputs
           inputs:
             repository: ${{ inputs.repository }}
+            runId: ${{ run.id }}
+            archives: >-
+              ${{ data.query('modelName == "' + inputs.devModel + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.outputs.map(o, o.path) }}
       - name: smoke-installed-packages
         dependsOn:
           - step: import-outputs
@@ -272,11 +278,35 @@ jobs:
             recipe: ${{ inputs.recipePath.split("/")[1] + "/" + inputs.recipePath.split("/")[2] }}
             build: >-
               ${{ data.query('modelName == "' + inputs.devModel + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes }}
-            repository: ${{ inputs.repository }}
+            repository: >-
+              ${{ data.query('modelName == "' + inputs.devModel + '" && specName == "import-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.repository }}
             dependenciesPath: ${{ inputs.smokeDependenciesPath }}
             shellBinding: ${{ inputs.shellModel }}
             legacyPackages: ${{ inputs.packages }}
             legacyArgv: ${{ inputs.smokeArgv }}
+      - name: discard-build
+        description: Remove this build's export, workspaces and run repository from the Mere root once its packages are tested, whether the test passed or failed.
+        dependsOn:
+          - step: smoke-installed-packages
+            condition:
+              type: or
+              conditions:
+                - type: succeeded
+                - type: failed
+        allowFailure: true
+        task:
+          type: model_method
+          modelIdOrName: ${{ inputs.devModel }}
+          methodName: discardBuild
+          inputs:
+            name: >-
+              ${{ data.query('modelName == "' + inputs.devModel + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.name }}
+            version: >-
+              ${{ data.query('modelName == "' + inputs.devModel + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.version }}
+            release: >-
+              ${{ data.query('modelName == "' + inputs.devModel + '" && specName == "build-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.release }}
+            repository: >-
+              ${{ data.query('modelName == "' + inputs.devModel + '" && specName == "import-result" && tags.workflowRunId == "' + run.id + '"')[0].attributes.repository }}
       - name: inspect-candidate-status
         dependsOn:
           - step: smoke-installed-packages
