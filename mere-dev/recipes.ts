@@ -5,6 +5,7 @@ import { bumpRelease as editBumpRelease, setVersion } from "./lib/edit.ts";
 import { findDependents, renderSummary } from "./lib/bump.ts";
 import { checkEntries, renderEntries } from "./lib/notes.ts";
 import { runChecked, runCommand } from "./lib/runner.ts";
+import { staleChildren, treeBytes } from "./lib/discard.ts";
 
 const GlobalArgs = z.object({
   repoUrl: z.string().min(1).default(
@@ -212,6 +213,34 @@ const CheckBindingsArgs = z.object({
   })).min(1),
 });
 
+const RecipeGcArgs = z.object({
+  olderThanDays: z.number().int().min(1).max(3650).default(14).describe(
+    "Remove only worktrees last changed more than this many days ago.",
+  ),
+  downloadsOlderThanDays: z.number().int().min(1).max(3650).default(30)
+    .describe(
+      "Remove only cached source archives last changed more than this many days ago.",
+    ),
+  apply: z.boolean().default(false).describe(
+    "Remove what is listed. Without it the method only reports.",
+  ),
+});
+
+const RecipeGcSchema = z.object({
+  apply: z.boolean(),
+  items: z.array(z.object({
+    category: z.enum(["worktree", "download"]),
+    path: z.string(),
+    ageDays: z.number().int().nonnegative(),
+    bytes: z.number().int().nonnegative(),
+    removed: z.boolean(),
+    skipped: z.string().optional(),
+  })),
+  bytes: z.number().int().nonnegative(),
+  removedBytes: z.number().int().nonnegative(),
+  schemaVersion: z.literal(1),
+});
+
 const ScanSchema = z.object({
   commit: z.string(),
   ref: z.string(),
@@ -348,7 +377,7 @@ async function listRecipes(root: string): Promise<string[]> {
 /** Behavior that reads, validates, builds, and edits Merelinux recipes. */
 export const model = {
   type: "@jeremy/mere-dev/recipes",
-  version: "2026.11.14.1",
+  version: "2026.12.14.1",
   description:
     "Read, scan, edit, and summarize merelinux recipes. Running mere on them belongs to @jeremy/mere-dev.",
   upgrades: [{
@@ -386,6 +415,13 @@ export const model = {
     toVersion: "2026.11.14.1",
     description:
       "Carry structured maintainer context with bump summaries so delivery can separate reviewer rationale from execution evidence. Global arguments unchanged.",
+    upgradeAttributes: (
+      old: Record<string, unknown>,
+    ): Record<string, unknown> => old,
+  }, {
+    toVersion: "2026.12.14.1",
+    description:
+      "Add the gc method and its resource, which removes old per-run worktrees and cached source archives. Global arguments unchanged.",
     upgradeAttributes: (
       old: Record<string, unknown>,
     ): Record<string, unknown> => old,
@@ -447,6 +483,13 @@ export const model = {
       description:
         "Outcome of a tree scan, including recipes that failed to parse",
       schema: ScanSchema,
+      lifetime: "infinite",
+      garbageCollection: 20,
+    },
+    gc: {
+      description:
+        "What gc found, and removed, among old worktrees and cached source archives",
+      schema: RecipeGcSchema,
       lifetime: "infinite",
       garbageCollection: 20,
     },
@@ -604,6 +647,117 @@ export const model = {
           existed: registered,
           removed,
           branchDeleted: branchExists,
+          schemaVersion: 1,
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+    gc: {
+      description:
+        "Find, and with apply remove, per-run bump worktrees (named bump-*) older than olderThanDays that are registered and have no uncommitted changes, and cached source archives older than downloadsOlderThanDays. Reports only unless apply is set. A worktree's branch is kept, so no commit is lost. A worktree with uncommitted changes is reported and left alone.",
+      kind: "action",
+      arguments: RecipeGcArgs,
+      execute: async (
+        args: z.infer<typeof RecipeGcArgs>,
+        context: Context,
+      ) => {
+        const { olderThanDays, downloadsOlderThanDays, apply } = RecipeGcArgs
+          .parse(args);
+        const globals = GlobalArgs.parse(context.globalArgs);
+        const checkout = checkoutDir(context.repoDir, globals.checkoutPath);
+        const worktrees = join(context.repoDir, ".swamp", "mere", "worktrees");
+        const items: z.infer<typeof RecipeGcSchema>["items"] = [];
+        let registered = new Set<string>();
+        try {
+          registered = new Set(
+            (await runChecked(
+              "git",
+              ["-C", checkout, "worktree", "list", "--porcelain"],
+              { signal: context.signal, timeoutMs: 30_000 },
+            )).stdout.split("\n").filter((l) => l.startsWith("worktree ")).map(
+              (l) => l.slice("worktree ".length),
+            ),
+          );
+        } catch (error) {
+          // Without the checkout no worktree can be proved safe to remove.
+          if (!(error instanceof Error)) throw error;
+        }
+        for (
+          const entry of await staleChildren(worktrees, /^bump-/, olderThanDays)
+        ) {
+          const bytes = await treeBytes(entry.path, context.signal).catch(() =>
+            0
+          );
+          const item: (typeof items)[number] = {
+            category: "worktree",
+            path: entry.path,
+            ageDays: entry.ageDays,
+            bytes,
+            removed: false,
+          };
+          if (!registered.has(entry.path)) {
+            item.skipped = "not a registered worktree of the shared checkout";
+          } else if (
+            (await runCommand(
+              "git",
+              ["-C", entry.path, "status", "--porcelain"],
+              { signal: context.signal, timeoutMs: 60_000 },
+            )).stdout.trim() !== ""
+          ) {
+            item.skipped = "has uncommitted changes";
+          } else if (apply) {
+            await runChecked(
+              "git",
+              ["-C", checkout, "worktree", "remove", entry.path],
+              { signal: context.signal, timeoutMs: 120_000 },
+            );
+            item.removed = true;
+          }
+          items.push(item);
+        }
+        if (apply) {
+          await runCommand("git", ["-C", checkout, "worktree", "prune"], {
+            signal: context.signal,
+            timeoutMs: 30_000,
+          }).catch(() => undefined);
+        }
+        const downloads = join(context.repoDir, ".swamp", "mere", "downloads");
+        const cutoff = Date.now() - downloadsOlderThanDays * 86_400_000;
+        try {
+          for await (const file of Deno.readDir(downloads)) {
+            if (!file.isFile) continue;
+            const path = join(downloads, file.name);
+            const info = await Deno.lstat(path);
+            if (!info.isFile || info.mtime === null) continue;
+            if (info.mtime.getTime() >= cutoff) continue;
+            const item: (typeof items)[number] = {
+              category: "download",
+              path,
+              ageDays: Math.floor(
+                (Date.now() - info.mtime.getTime()) / 86_400_000,
+              ),
+              bytes: info.size,
+              removed: false,
+            };
+            if (apply) {
+              await Deno.remove(path);
+              item.removed = true;
+            }
+            items.push(item);
+          }
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        }
+        const bytes = items.reduce((sum, item) => sum + item.bytes, 0);
+        const removedBytes = items.reduce(
+          (sum, item) => sum + (item.removed ? item.bytes : 0),
+          0,
+        );
+        const handle = await context.writeResource("gc", "gc", {
+          apply,
+          items,
+          bytes,
+          removedBytes,
           schemaVersion: 1,
         });
         return { dataHandles: [handle] };
