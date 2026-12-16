@@ -33,6 +33,35 @@ explaining why, or breaks the length and wrapping rules, fails in seconds and
 not after the build. `@jeremy/mere-delivery` holds the standard: see its
 `COMMIT_MESSAGES.md`, or call its `describeStandards` method.
 
+## Carry a proposed change through review
+
+`@jeremy/merelinux-change` is the end-to-end path for a change to
+`github.com/jhuntwork/merelinux` that someone writes by hand. It clones main,
+creates the branch at an explicit `baseSha`, and suspends so the change can be
+made and reviewed in the clone. Approving the step hands the checkout to
+`recipe-attested-delivery`, which commits the allowed paths, builds and smoke
+tests that exact tree once, publishes the signed evidence, and opens the pull
+request. The pull request's `recipe/lifecycle-evidence` check therefore passes
+without a second build.
+
+```sh
+swamp workflow run @jeremy/merelinux-change \
+  --input worktreePath=/absolute/new/empty/dir --input branch=expat-upgrade \
+  --input baseSha="$base" --input recipePath=recipes/core/expat/recipe.kdl \
+  --input 'allowedPaths:json=["recipes/core/expat/recipe.kdl"]' \
+  --input proposal='Upgrade expat.' \
+  --input 'acceptanceCriteria:json=["The recipe builds."]' \
+  --input 'title=expat: upgrade to 2.11.0' \
+  --input rationale='Fixes upstream advisories.' \
+  --input mereBinaryPath=/absolute/mere --input cosignBinary=/absolute/cosign
+```
+
+`signerBinding` defaults to `merelinux-lifecycle-signer` and `prModel` to
+`merelinux-pr`. The recipe is tested by its `smoke.json` when it has one; a
+recipe without one is validated and built but has no installed-package test. The
+title and rationale follow the same standard as `recipe-attested-delivery`. The
+workflow packages no bindings, credentials or vault values.
+
 ## Bump a recipe
 
 `recipe-bump` picks the target version, downloads and hashes the new sources,

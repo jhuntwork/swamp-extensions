@@ -1,0 +1,194 @@
+id: 7af6c0f1-43d8-4ef4-9f0a-cc1a8fd78b24
+name: "@jeremy/merelinux-change"
+description: >-
+  Proposal-led delivery workflow for a MereLinux recipe change. It creates an
+  isolated clone from main, suspends for scoped implementation and review, then
+  hands the change to @jeremy/mere-evidence-delivery/recipe-attested-delivery,
+  which commits it, builds and smoke-tests that exact tree once, publishes
+  signed lifecycle evidence, and opens the pull request.
+version: 1
+concurrency: 1
+inputs:
+  properties:
+    worktreePath:
+      type: string
+      minLength: 1
+      description: New, empty local path for this isolated clone.
+    branch:
+      type: string
+      minLength: 1
+      pattern: "^[a-z0-9][a-z0-9._-]*$"
+      description: Informal branch name, lowercase, without slashes.
+    baseSha:
+      type: string
+      pattern: "^[0-9a-f]{40}$"
+      description: Full lowercase SHA of the commit on main from which the branch is created.
+    proposal:
+      type: string
+      minLength: 1
+    acceptanceCriteria:
+      type: array
+      minItems: 1
+      items:
+        type: string
+        minLength: 1
+    allowedPaths:
+      type: array
+      minItems: 1
+      items:
+        type: string
+      description: Exact repository-relative paths the workflow may commit. All paths under recipes/ must belong to the selected recipe.
+    recipePath:
+      type: string
+      minLength: 1
+      pattern: '^recipes/[^/]+/[^/]+/recipe\.kdl$'
+      description: Repository-relative recipe.kdl to validate and build.
+    title:
+      type: string
+      minLength: 1
+      maxLength: 69
+      description: >-
+        Commit subject and pull-request title: name the recipe and say what
+        changes, for example "expat: upgrade to 2.11.0". At most 69 characters.
+        Call describeStandards on @jeremy/mere-delivery for the full standard.
+    rationale:
+      type: string
+      default: ""
+      description: >-
+        The commit body, which is also the pull-request body: why the change is
+        made and the choices behind it, with links to the upstream release notes
+        or advisories. Wrap lines at 72 characters. Leave out how the change
+        was tested, because the signed evidence and CI record that.
+    mereBinaryPath:
+      type: string
+      minLength: 1
+      description: Absolute path of the approved static Mere binary.
+    cosignBinary:
+      type: string
+      minLength: 1
+      description: Absolute path of the cosign binary used to verify the signed evidence before it is published.
+    signerBinding:
+      type: string
+      minLength: 1
+      default: merelinux-lifecycle-signer
+      description: "@dataverket/cosign/signer behavior holding the attestation key."
+    prModel:
+      type: string
+      minLength: 1
+      default: merelinux-pr
+    expectedAuthorEmail:
+      type: string
+      default: ""
+      description: When set, the commit's author must have this email.
+    buildTimeoutMinutes:
+      type: integer
+      minimum: 1
+      maximum: 240
+      default: 60
+      description: Minutes before the build is stopped. Large recipes such as firefox need more than the default.
+  required:
+    - worktreePath
+    - branch
+    - baseSha
+    - proposal
+    - acceptanceCriteria
+    - allowedPaths
+    - recipePath
+    - title
+    - mereBinaryPath
+    - cosignBinary
+jobs:
+  - name: prepare
+    description: Create a clean MereLinux clone and branch from the explicit immutable base.
+    steps:
+      - name: assert-recipe-is-scoped
+        task:
+          type: assert
+          expr: inputs.allowedPaths.exists(path, path == inputs.recipePath)
+          message: The recipe selected for validation must be included in allowedPaths.
+          severity: high
+      - name: clone-main
+        dependsOn:
+          - step: assert-recipe-is-scoped
+            condition:
+              type: succeeded
+        task:
+          type: model_method
+          modelType: "@swamp/git"
+          modelName: ${{ "merelinux-clone-" + run.id }}
+          methodName: clone
+          inputs:
+            url: git@github.com:jhuntwork/merelinux.git
+            path: ${{ inputs.worktreePath }}
+            branch: main
+            depth: 0
+      - name: create-branch
+        dependsOn:
+          - step: clone-main
+            condition:
+              type: succeeded
+        task:
+          type: model_method
+          modelType: "@swamp/git"
+          modelName: ${{ "merelinux-worktree-" + run.id }}
+          methodName: branch
+          inputs:
+            repoPath: ${{ inputs.worktreePath }}
+            name: ${{ inputs.branch }}
+            create: true
+            startPoint: ${{ inputs.baseSha }}
+        dataOutputOverrides:
+          - specName: branchResult
+            lifetime: workflow
+      - name: assert-branch-recorded
+        dependsOn:
+          - step: create-branch
+            condition:
+              type: succeeded
+        task:
+          type: assert
+          expr: >-
+            data.findBySpec("merelinux-worktree-" + run.id, "branchResult")[0].attributes.current == inputs.branch
+          message: Branch creation did not produce workflow-lifetime Git evidence for the requested branch.
+          severity: high
+  - name: implementation-review
+    description: Suspend after preparation for scoped recipe implementation and diff review.
+    dependsOn:
+      - job: prepare
+        condition:
+          type: succeeded
+    steps:
+      - name: approve-implementation
+        task:
+          type: manual_approval
+          prompt: >-
+            Implement only the accepted MereLinux recipe proposal in this run's
+            isolated checkout, review the complete diff against the immutable
+            base, and confirm every changed path is allowed. Approval resumes
+            the attested delivery, which commits the change, builds and tests
+            it once, signs the evidence, and opens the pull request.
+  - name: deliver
+    description: Commit, build once, sign the lifecycle evidence, and open the pull request.
+    dependsOn:
+      - job: implementation-review
+        condition:
+          type: succeeded
+    steps:
+      - name: attested-delivery
+        task:
+          type: workflow
+          workflowIdOrName: "@jeremy/mere-evidence-delivery/recipe-attested-delivery"
+          inputs:
+            checkoutPath: ${{ inputs.worktreePath }}
+            recipe: ${{ inputs.recipePath.split("/")[1] + "/" + inputs.recipePath.split("/")[2] }}
+            branch: ${{ inputs.branch }}
+            baseSha: ${{ inputs.baseSha }}
+            allowedPaths: ${{ inputs.allowedPaths }}
+            title: ${{ inputs.title }}
+            rationale: ${{ inputs.rationale }}
+            mereBinaryPath: ${{ inputs.mereBinaryPath }}
+            cosignBinary: ${{ inputs.cosignBinary }}
+            signerBinding: ${{ inputs.signerBinding }}
+            prBinding: ${{ inputs.prModel }}
+            expectedAuthorEmail: ${{ inputs.expectedAuthorEmail }}
+            buildTimeoutMinutes: ${{ inputs.buildTimeoutMinutes }}

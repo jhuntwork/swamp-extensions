@@ -1,7 +1,7 @@
 manifestVersion: 1
 name: "@jeremy/mere-evidence-delivery"
 version: "2026.12.14.1"
-description: Deliver a committed Mere Linux recipe candidate with signed lifecycle evidence, bump a recipe and deliver it that way, or publish and notify using an existing proof without rebuilding.
+description: Deliver a committed Mere Linux recipe candidate with signed lifecycle evidence, carry a proposed recipe change through review and that delivery, bump a recipe and deliver it that way, or publish and notify using an existing proof without rebuilding.
 repository: "https://github.com/jhuntwork/swamp-extensions"
 license: MIT
 paths:
@@ -10,6 +10,7 @@ models:
   - evidence.ts
   - notify.ts
 workflows:
+  - merelinux-change.yaml
   - recipe-attested-delivery.yaml
   - recipe-bump.yaml
   - recipe-evidence-publish.yaml

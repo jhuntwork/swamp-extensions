@@ -69,36 +69,13 @@ Deno.test("parseSha256Sums rejects a missing release asset", () => {
   );
 });
 
-Deno.test("packaged MereLinux workflow preserves the recipe delivery boundaries", async () => {
-  const workflow = await Deno.readTextFile(
-    new URL("./merelinux-change.yaml", import.meta.url),
-  );
-  for (
-    const required of [
-      'name: "@jeremy/merelinux-change"',
-      "methodName: validate",
-      "methodName: build",
-      "methodName: importOutputs",
-      'workflowIdOrName: "@jeremy/mere-dev/recipe-installed-smoke"',
-      'workflowIdOrName: "@jeremy/mere-delivery/deliver-change"',
-      "rationale: ${{ inputs.rationale }}",
-      "title: ${{ inputs.title }}",
-      "checkDetail: The recipe validated, built, imported, and passed its installed-package smoke test.",
-      "profile: merelinux",
-      "repository: jhuntwork/merelinux",
-    ]
-  ) {
-    assertStringIncludes(workflow, required);
-  }
+Deno.test("installed smoke runs in the Mere shell from the root, not the worktree", async () => {
   const smoke = await Deno.readTextFile(
     new URL("./recipe-installed-smoke.yaml", import.meta.url),
   );
   assertStringIncludes(smoke, "methodName: run");
   assertStringIncludes(smoke, "workdir: /");
   assertEquals(smoke.includes("workdir: ${{ inputs.worktreePath }}"), false);
-  // Committing and publishing belong to mere-delivery; this workflow must not.
-  assertEquals(workflow.includes("methodName: commit"), false);
-  assertEquals(workflow.includes("methodName: push"), false);
 });
 
 Deno.test({
