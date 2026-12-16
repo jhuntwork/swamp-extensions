@@ -1,6 +1,6 @@
 import { assertEquals, assertThrows } from "jsr:@std/assert@1.0.19";
 import { parse } from "jsr:@std/yaml@1.0.12";
-import { reference } from "./evidence.ts";
+import { changes, parseStatus, reference } from "./evidence.ts";
 
 type Step = {
   name: string;
@@ -339,4 +339,68 @@ Deno.test("merelinux-change builds nothing itself and hands the approved edit to
     ) => [dependency.job, dependency.condition.type]);
   assertEquals(dependsOn("implementation-review"), [["prepare", "succeeded"]]);
   assertEquals(dependsOn("deliver"), [["implementation-review", "succeeded"]]);
+});
+
+Deno.test("parseStatus returns one entry per path, including spaces and both sides of a rename", () => {
+  assertEquals(
+    parseStatus(
+      "?? recipes/core/x/recipe.kdl\0 M recipes/core/y/a file.txt\0R  new.kdl\0old.kdl\0",
+    ),
+    {
+      entries: [
+        { status: "??", path: "recipes/core/x/recipe.kdl" },
+        { status: " M", path: "recipes/core/y/a file.txt" },
+        { status: "R ", path: "new.kdl" },
+        { status: "R ", path: "old.kdl" },
+      ],
+    },
+  );
+  assertEquals(parseStatus(""), { entries: [] });
+  assertThrows(() => parseStatus("?? unterminated"));
+  assertThrows(() => parseStatus("R  new.kdl\0"));
+});
+
+Deno.test("changes lists the files of an untracked directory, not the directory", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const git = async (...args: string[]) => {
+      // swamp-quality-ignore deno-command: test fixture repository, fixed argv
+      const result = await new Deno.Command("git", {
+        args: ["-C", dir, ...args],
+        stdout: "null",
+        stderr: "piped",
+      }).output();
+      if (!result.success) {
+        throw new Error(new TextDecoder().decode(result.stderr));
+      }
+    };
+    await git("init", "--quiet");
+    await Deno.mkdir(`${dir}/recipes/core/new`, { recursive: true });
+    await Deno.writeTextFile(`${dir}/recipes/core/new/recipe.kdl`, "recipe {}");
+    await Deno.writeTextFile(`${dir}/recipes/core/new/extra.patch`, "x");
+    const logger = { info() {} };
+    const result = await changes(dir, { logger } as never);
+    assertEquals(result.entries.map((entry) => entry.path).sort(), [
+      "recipes/core/new/extra.patch",
+      "recipes/core/new/recipe.kdl",
+    ]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("the scope check reads every changed file, not the collapsed git status", async () => {
+  const text = await Deno.readTextFile(
+    new URL("./recipe-attested-delivery.yaml", import.meta.url),
+  );
+  const route = await steps("./recipe-attested-delivery.yaml");
+  const inspect = route.find((step) => step.name === "inspect-changes")!;
+  assertEquals(inspect.task.methodName, "inspectChanges");
+  const assertScope = route.find((step) => step.name === "assert-scope")!;
+  assertEquals(
+    assertScope.dependsOn?.some((d) => d.step === "inspect-changes"),
+    true,
+  );
+  assertEquals(text.includes('"changed-paths").attributes.entries.all'), true);
+  assertEquals(text.includes('"status").attributes.entries'), false);
 });

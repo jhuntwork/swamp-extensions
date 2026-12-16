@@ -9,7 +9,8 @@ changing its fingerprint. It does not publish packages or change GitHub checks.
 Use a trusted, reviewed worktree on the intended branch. Its pending changes
 must be within `allowedPaths`; the list must include the selected recipe and
 must not include another recipe. The commit subject and rationale are used for
-both the local commit and pull request.
+both the local commit and pull request. A new recipe directory is checked file
+by file, so list each of its files in `allowedPaths`.
 
 ```sh
 swamp workflow run @jeremy/mere-evidence-delivery/recipe-attested-delivery \
