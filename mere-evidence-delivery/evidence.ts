@@ -15,6 +15,9 @@ const transport = z.object({
   alreadyPublished: z.boolean(),
 });
 const remoteUrl = `https://github.com/${repository}.git`;
+const changedPaths = z.object({
+  entries: z.array(z.object({ status: z.string(), path: z.string() })),
+});
 type Context = {
   signal?: AbortSignal;
   repoDir: string;
@@ -73,6 +76,47 @@ async function cleanHead(path: string, ctx: Context) {
     ctx,
   )).trim().split("\n");
   return { head: oid.parse(head), tree: oid.parse(tree) };
+}
+
+/**
+ * Parse `git status --porcelain=v1 -z`, which lists every untracked file
+ * when run with `--untracked-files=all`. A rename or copy carries two paths;
+ * both are returned, because a scope check must allow both.
+ */
+export function parseStatus(output: string): z.infer<typeof changedPaths> {
+  const entries: { status: string; path: string }[] = [];
+  const fields = output.split("\0");
+  if (fields.pop() !== "") {
+    throw new Error("Expected NUL-terminated git status output");
+  }
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i];
+    if (field.length < 4 || field[2] !== " ") {
+      throw new Error(`Unexpected git status entry: ${field}`);
+    }
+    const status = field.slice(0, 2);
+    entries.push({ status, path: field.slice(3) });
+    if (status.includes("R") || status.includes("C")) {
+      const original = fields[++i];
+      if (!original) throw new Error("Rename entry is missing its source path");
+      entries.push({ status, path: original });
+    }
+  }
+  return { entries };
+}
+
+/** Every changed path in the checkout, with untracked directories expanded to their files. */
+export async function changes(path: string, ctx: Context) {
+  return parseStatus(
+    await command("/usr/bin/git", [
+      "-C",
+      path,
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+    ], ctx),
+  );
 }
 
 /** The ref is transport only; the caller must verify the signature and scope first. */
@@ -145,8 +189,33 @@ export const extension = {
       lifetime: "7d",
       garbageCollection: 5,
     },
+    changedPaths: {
+      description: "Every changed path in a checkout, one entry per file",
+      schema: changedPaths,
+      lifetime: "7d",
+      garbageCollection: 5,
+    },
   },
   methods: [{
+    inspectChanges: {
+      description:
+        "List every changed path in a checkout, expanding untracked directories to their files, so a scope check sees each file",
+      arguments: z.object({ checkoutPath: absolute }),
+      execute: async (
+        { checkoutPath }: { checkoutPath: string },
+        ctx: Context,
+      ) => {
+        const result = await changes(checkoutPath, ctx);
+        ctx.logger.info("Found {count} changed paths", {
+          count: result.entries.length,
+        });
+        return {
+          dataHandles: [
+            await ctx.writeResource("changedPaths", "changed-paths", result),
+          ],
+        };
+      },
+    },
     stageEvidenceTransport: {
       description:
         "Verify a detached recipe proof with protected-base policy and stage its two files in a private Git repository",

@@ -75,9 +75,20 @@ jobs:
           methodName: status
           inputs:
             repoPath: ${{ inputs.checkoutPath }}
-      - name: assert-scope
+      - name: inspect-changes
         dependsOn:
           - step: inspect-status
+            condition: { type: succeeded }
+        task:
+          type: model_method
+          modelType: "@jeremy/mere-dev"
+          modelName: ${{ "mere-attested-changes-" + run.id }}
+          methodName: inspectChanges
+          inputs:
+            checkoutPath: ${{ inputs.checkoutPath }}
+      - name: assert-scope
+        dependsOn:
+          - step: inspect-changes
             condition: { type: succeeded }
         task:
           type: assert
@@ -86,7 +97,7 @@ jobs:
             data.latest("mere-attested-git-" + run.id, "branch-list").attributes.current == inputs.branch &&
             inputs.allowedPaths.exists(p, p == "recipes/" + inputs.recipe + "/recipe.kdl") &&
             inputs.allowedPaths.all(p, !p.startsWith("recipes/") || p.startsWith("recipes/" + inputs.recipe + "/")) &&
-            data.latest("mere-attested-git-" + run.id, "status").attributes.entries.all(entry, inputs.allowedPaths.exists(p, p == entry.path))
+            data.latest("mere-attested-changes-" + run.id, "changed-paths").attributes.entries.all(entry, inputs.allowedPaths.exists(p, p == entry.path))
           message: Use a non-main worktree with only allowed changes for the selected recipe.
           severity: high
       - name: compose
