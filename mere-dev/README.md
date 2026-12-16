@@ -8,9 +8,10 @@ Everything for working on MereLinux recipes. One extension, three behaviors:
 | `@jeremy/mere-dev/recipes` | Reads the recipe tree: `scan`, `read`, and the edits a version bump needs (`setVersion`, `bumpRelease`, `workspace`, `cleanWorktree`, `dependents`, `recordReviewNotes`, `summarize`). It never runs `mere`. |
 | `@jeremy/mere-dev/source`  | Looks up the newest upstream version of each recipe (GitHub tags and releases, then Anitya), and downloads and hashes sources for a bump.                                                                    |
 
-`recipe-scan` reports upstream drift. `recipe-rebuild` and `merelinux-change`
-hand implementation-ready changes to `@jeremy/mere-delivery`.
+`recipe-scan` reports upstream drift. `recipe-rebuild` hands
+implementation-ready changes to `@jeremy/mere-delivery`.
 `recipe-candidate-smoke` tests a signed release candidate without delivering it.
+`merelinux-change` and `recipe-bump` live in `@jeremy/mere-evidence-delivery`.
 
 The delivery workflows prefer a recipe's installed-package QEMU smoke
 declaration. `@jeremy/mere-shell` is the fallback for recipes without a
@@ -360,16 +361,15 @@ summarized before it is built.
 give a `reason`, which becomes the problem field in the structured pull-request
 context. The workflow supplies the rebuild rationale separately.
 
-`merelinux-change` calls `recipe-installed-smoke` with the build record from the
-current run. If `smoke.json` is present, QEMU tests the imported archive
-matching that build's SHA-256, without rebuilding it. The QEMU check requires
-Linux x86_64 and a static Mere binary; use `smokeDependenciesPath` to replay a
-saved snapshot instead of resolving against the current public repository. A
-missing dependency or invalid declaration fails the check rather than falling
-back to another test. Without `smoke.json`, supply the legacy package list
-(`packages`) and exact argv (`smokeArgv`) and bind `@jeremy/mere-shell` to the
-same Mere root and version. The package list must include an output of the
-current build.
+`recipe-installed-smoke` tests an imported build. If `smoke.json` is present,
+QEMU tests the imported archive matching that build's SHA-256, without
+rebuilding it. The QEMU check requires Linux x86_64 and a static Mere binary;
+use `smokeDependenciesPath` to replay a saved snapshot instead of resolving
+against the current public repository. A missing dependency or invalid
+declaration fails the check rather than falling back to another test. Without
+`smoke.json`, supply the legacy package list (`packages`) and exact argv
+(`smokeArgv`) and bind `@jeremy/mere-shell` to the same Mere root and version.
+The package list must include an output of the current build.
 
 ## State and cleanup
 
@@ -402,39 +402,6 @@ every binding that has its own `mereRoot`.
 
 Run builds of the same recipe one at a time: `build` and `discardBuild` work on
 the recipe's export directory in the shared root.
-
-## Packaged `merelinux-change` workflow
-
-The package includes the canonical end-to-end workflow for publishable changes
-to `github.com/jhuntwork/merelinux`. It prepares a fresh branch from an explicit
-main commit, suspends for scoped implementation, and then requires this complete
-recipe contribution path before review delivery:
-
-1. validate the selected `recipe.kdl`;
-2. build it in Mere's isolated build environment;
-3. import the built outputs into a named local repository;
-4. install an explicit package set into an isolated `@jeremy/mere-shell`
-   profile;
-5. run an exact argv smoke check without shell interpretation;
-6. commit only approved paths, push without force, and create and read back a
-   pull request.
-
-The workflow intentionally packages no model instances, repository credentials,
-or vault values. Before running it, create:
-
-- an `@jeremy/mere-dev` binding (default name `merelinux-recipe-validation`);
-- an `@jeremy/mere-shell` binding (default name `merelinux-recipe-smoke`) using
-  the same `mereRoot` and Mere version; pin both bindings when reproducibility
-  is required, while `latest` resolves from the same hosted GitHub release
-  source;
-- an `@jeremy/github-pr` binding (default name `merelinux-pr`) scoped to
-  `jhuntwork/merelinux` and the operator's vault credential.
-
-The `issue` input associates the pull request with an issue. The optional
-`issueAction` input defaults to `reference`, which adds or preserves a
-non-closing reference. Set it to `fixes` only when the pull request should
-contain `Fixes #N` and close that issue. An issue number alone never closes an
-issue.
 
 ## How it works
 

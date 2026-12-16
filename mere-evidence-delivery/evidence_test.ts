@@ -206,3 +206,137 @@ Deno.test("recipe-bump checks every binding it needs before it downloads anythin
     assertEquals(text.includes(`type: "${type}"`), true, type);
   }
 });
+
+type ChangeWorkflow = {
+  name: string;
+  inputs: {
+    required: string[];
+    properties: Record<
+      string,
+      { pattern?: string; default?: unknown; maxLength?: number }
+    >;
+  };
+  jobs: {
+    name: string;
+    dependsOn?: { job: string; condition: { type: string } }[];
+    steps: Step[];
+  }[];
+};
+
+async function change() {
+  return parse(
+    await Deno.readTextFile(
+      new URL("./merelinux-change.yaml", import.meta.url),
+    ),
+  ) as ChangeWorkflow;
+}
+
+Deno.test("merelinux-change accepts recipe paths, not escaped dots or other files", async () => {
+  const workflow = await change();
+  const pattern = new RegExp(workflow.inputs.properties.recipePath.pattern!);
+  for (
+    const path of [
+      "recipes/desktop/gmpopenh264/recipe.kdl",
+      "recipes/core/zlib-ng/recipe.kdl",
+    ]
+  ) {
+    assertEquals(pattern.test(path), true, path);
+  }
+  for (
+    const path of [
+      "recipes/desktop/gmpopenh264/recipeXkdl",
+      "recipes/desktop/gmpopenh264/recipe\\.kdl",
+      "recipes/desktop/gmpopenh264/recipe.kdl.bak",
+      "recipes/desktop/gmpopenh264/nested/recipe.kdl",
+      "desktop/gmpopenh264",
+    ]
+  ) {
+    assertEquals(pattern.test(path), false, path);
+  }
+});
+
+Deno.test("merelinux-change takes the inputs the attested delivery validates", async () => {
+  const { inputs } = await change();
+  const delivery = parse(
+    await Deno.readTextFile(
+      new URL("./recipe-attested-delivery.yaml", import.meta.url),
+    ),
+  ) as ChangeWorkflow;
+  for (const key of ["branch", "baseSha"]) {
+    assertEquals(
+      inputs.properties[key].pattern,
+      delivery.inputs.properties[key].pattern,
+      key,
+    );
+  }
+  assertEquals(inputs.properties.title.maxLength, 69);
+  assertEquals(inputs.required.includes("mereBinaryPath"), true);
+  assertEquals(inputs.required.includes("cosignBinary"), true);
+  assertEquals(
+    inputs.properties.signerBinding.default,
+    "merelinux-lifecycle-signer",
+  );
+  assertEquals(inputs.properties.prModel.default, "merelinux-pr");
+});
+
+Deno.test("merelinux-change builds nothing itself and hands the approved edit to the attested delivery", async () => {
+  const workflow = await change();
+  assertEquals(workflow.name, "@jeremy/merelinux-change");
+  assertEquals(workflow.jobs.map((job) => job.name), [
+    "prepare",
+    "implementation-review",
+    "deliver",
+  ]);
+  const all = workflow.jobs.flatMap((job) => job.steps);
+  for (
+    const method of [
+      "validate",
+      "build",
+      "importOutputs",
+      "discardBuild",
+      "commit",
+      "push",
+    ]
+  ) {
+    assertEquals(
+      all.some((step) => step.task.methodName === method),
+      false,
+      method,
+    );
+  }
+  assertEquals(
+    all.filter((step) => step.task.workflowIdOrName !== undefined).map((step) =>
+      step.task.workflowIdOrName
+    ),
+    ["@jeremy/mere-evidence-delivery/recipe-attested-delivery"],
+  );
+  const inputs = all.find((step) => step.name === "attested-delivery")!.task
+    .inputs!;
+  assertEquals(inputs.checkoutPath, "${{ inputs.worktreePath }}");
+  assertEquals(
+    inputs.recipe,
+    '${{ inputs.recipePath.split("/")[1] + "/" + inputs.recipePath.split("/")[2] }}',
+  );
+  for (
+    const key of [
+      "branch",
+      "baseSha",
+      "allowedPaths",
+      "title",
+      "rationale",
+      "mereBinaryPath",
+      "cosignBinary",
+      "signerBinding",
+      "buildTimeoutMinutes",
+    ]
+  ) {
+    assertEquals(inputs[key], `\${{ inputs.${key} }}`, key);
+  }
+  assertEquals(inputs.prBinding, "${{ inputs.prModel }}");
+  const dependsOn = (job: string) =>
+    workflow.jobs.find((candidate) => candidate.name === job)!.dependsOn!.map((
+      dependency,
+    ) => [dependency.job, dependency.condition.type]);
+  assertEquals(dependsOn("implementation-review"), [["prepare", "succeeded"]]);
+  assertEquals(dependsOn("deliver"), [["implementation-review", "succeeded"]]);
+});

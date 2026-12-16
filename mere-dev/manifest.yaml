@@ -19,7 +19,6 @@ models:
   - candidate_smoke.ts
   - lifecycle_evidence.ts
 workflows:
-  - merelinux-change.yaml
   - recipe-scan.yaml
   - recipe-candidate-smoke.yaml
   - recipe-candidate-validation.yaml
