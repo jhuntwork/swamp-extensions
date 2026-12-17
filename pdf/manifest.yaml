@@ -1,0 +1,37 @@
+manifestVersion: 1
+name: "@jeremy/pdf"
+version: "2026.12.17.1"
+description: >
+  Render local HTML files to PDF with WeasyPrint, and keep a record of each
+  render: page count, page size, SHA-256 of the source and the PDF, and
+  WeasyPrint's warnings. The PDF is stored as swamp data and can also be written
+  to a path.
+
+  `renderHtml` can require an exact page count and writes nothing when it is
+  wrong, and it will not replace an existing output file unless asked. Network
+  fetches are off by default: only file: and data: resources are loaded unless
+  allowNetwork is true. `check` reports whether the configured Python can import
+  WeasyPrint. WeasyPrint can run from a virtualenv; set the `python` global
+  argument to its interpreter.
+repository: "https://github.com/jhuntwork/swamp-extensions"
+license: MIT
+paths:
+  base: manifest
+models:
+  - mod.ts
+workflows: []
+vaults: []
+drivers: []
+datastores: []
+reports: []
+additionalFiles:
+  - README.md
+  - LICENSE.txt
+  - mod_test.ts
+labels:
+  - pdf
+  - html
+  - weasyprint
+  - documents
+  - render
+dependencies: []
