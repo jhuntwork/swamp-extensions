@@ -12,6 +12,7 @@ import {
   parseBlake3Output,
   parseSha256Sums,
   recipeFile,
+  runBounded,
   runCommand,
 } from "./mod.ts";
 
@@ -709,6 +710,146 @@ Deno.test("gc runs mere store clean only when asked, and as a dry run unless app
   } finally {
     if (previous === undefined) Deno.env.delete("SWAMP_REPO_DIR");
     else Deno.env.set("SWAMP_REPO_DIR", previous);
+    await f.cleanup();
+  }
+});
+
+Deno.test("runBounded stops a command whose activity stops and reports it as stalled", async () => {
+  const started = Date.now();
+  const result = await runBounded("sleep", ["30"], {
+    timeoutMs: 60_000,
+    idle: {
+      ms: 200,
+      pollMs: 50,
+      lastActivity: () => Promise.resolve(undefined),
+    },
+  });
+  assertEquals(result.stalled, true);
+  assertEquals(result.exitCode === 0, false);
+  assertEquals(Date.now() - started < 10_000, true);
+});
+
+Deno.test("runBounded lets a command run while its activity keeps advancing", async () => {
+  const result = await runBounded("sleep", ["1"], {
+    timeoutMs: 60_000,
+    idle: {
+      ms: 500,
+      pollMs: 50,
+      lastActivity: () => Promise.resolve(Date.now()),
+    },
+  });
+  assertEquals(result.stalled, false);
+  assertEquals(result.exitCode, 0);
+});
+
+Deno.test("runBounded without a watchdog never reports a stall", async () => {
+  const result = await runBounded("true", [], { timeoutMs: 60_000 });
+  assertEquals(result.stalled, false);
+  assertEquals(result.exitCode, 0);
+});
+
+Deno.test("build skips cache reads only when noCache is asked for", async () => {
+  const log = await Deno.makeTempFile({ prefix: "mere-calls-" });
+  const f = await fixture("exit 0");
+  try {
+    await Deno.writeTextFile(
+      join(f.base, "mere"),
+      `#!/bin/sh\necho "$@" >> '${log}'\n${exportScript(f.root, "x86_64")}\n`,
+    );
+    const base = {
+      recipe: "core/demo",
+      checkoutPath: f.checkout,
+      timeoutMinutes: 5,
+    };
+    await f.run(() => exec("build")(base, f.context));
+    await f.run(() => exec("build")({ ...base, noCache: true }, f.context));
+    const calls = (await Deno.readTextFile(log)).trim().split("\n");
+    assertEquals(calls.length, 2);
+    assertEquals(calls[0].includes("--no-cache"), false);
+    assertEquals(calls[1].includes("--no-cache"), true);
+    const records = f.written.filter((w) => w.spec === "build-result");
+    assertEquals(records.map((r) => r.data.noCache), [false, true]);
+  } finally {
+    await Deno.remove(log);
+    await f.cleanup();
+  }
+});
+
+Deno.test("build links the root's cache to the shared build cache", async () => {
+  const f = await fixture("exit 0");
+  try {
+    await Deno.writeTextFile(
+      join(f.base, "mere"),
+      `#!/bin/sh\n${exportScript(f.root, "x86_64")}\n`,
+    );
+    const shared = join(f.base, "shared-cache");
+    const context = {
+      ...f.context,
+      globalArgs: { ...f.context.globalArgs, buildCacheDir: shared },
+    };
+    await f.run(() =>
+      exec("build")(
+        { recipe: "core/demo", checkoutPath: f.checkout, timeoutMinutes: 5 },
+        context,
+      )
+    );
+    assertEquals(
+      await Deno.readLink(join(f.root, "mere", "dev", "cache")),
+      shared,
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+Deno.test("build leaves the root's own cache alone without a shared cache", async () => {
+  const f = await fixture("exit 0");
+  try {
+    await Deno.writeTextFile(
+      join(f.base, "mere"),
+      `#!/bin/sh\n${exportScript(f.root, "x86_64")}\n`,
+    );
+    await f.run(() =>
+      exec("build")(
+        { recipe: "core/demo", checkoutPath: f.checkout, timeoutMinutes: 5 },
+        f.context,
+      )
+    );
+    await assertRejects(
+      () => Deno.readLink(join(f.root, "mere", "dev", "cache")),
+      Error,
+      "",
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+Deno.test("build stops a stalled build, says why, and keeps the failure record", async () => {
+  const f = await fixture("exec sleep 30");
+  try {
+    const started = Date.now();
+    await assertRejects(
+      () =>
+        f.run(() =>
+          exec("build")({
+            recipe: "core/demo",
+            checkoutPath: f.checkout,
+            timeoutMinutes: 5,
+            idleMinutes: 0.01,
+          }, f.context)
+        ),
+      Error,
+      "build.log did not change for 0.01 minutes",
+    );
+    assertEquals(Date.now() - started < 15_000, true);
+    const record = f.written.find((w) => w.spec === "build-result")!.data;
+    assertEquals(record.ok, false);
+    assertStringIncludes(
+      record.errorLine as string,
+      "phases that completed stay in the build cache",
+    );
+  } finally {
     await f.cleanup();
   }
 });

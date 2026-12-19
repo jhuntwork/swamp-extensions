@@ -5,6 +5,7 @@
 import { z } from "npm:zod@4.4.3";
 import { join } from "node:path";
 import { parseRecipe } from "./lib/kdl.ts";
+import { linkBuildCache } from "./lib/cache.ts";
 import {
   diagnose,
   findOutputDir,
@@ -51,6 +52,9 @@ const GlobalArgsSchema = z.object({
   mereRoot: z.string().default("").describe(
     "Dedicated root path for the mere tree. Empty = auto ($SWAMP_REPO_DIR/.swamp/mere-dev/root).",
   ),
+  buildCacheDir: z.string().default("").describe(
+    "Absolute path of a persistent build cache. When set, the root's mere/dev/cache is a link to it, so a private root reuses fetched sources, unpacked trees, dependency profiles and completed build phases from earlier roots. The store, repositories and outputs stay in the root. Empty keeps the cache inside the root.",
+  ),
 });
 
 const RecipeName = z.string().regex(
@@ -69,8 +73,13 @@ const RecipeArgs = z.object({
 });
 
 const BuildArgs = RecipeArgs.extend({
-  noCache: z.boolean().default(true).describe("Pass --no-cache, as CI does."),
+  noCache: z.boolean().default(false).describe(
+    "Pass --no-cache: skip build-cache reads for this run. Fresh results still update the cache.",
+  ),
   timeoutMinutes: z.number().int().min(1).max(240).default(60),
+  idleMinutes: z.number().min(0).max(240).default(0).describe(
+    "Stop the build when its build.log has not changed for this many minutes. 0 turns the watchdog off. A completed phase stays in the cache, so the same request resumes from there.",
+  ),
 });
 
 const OutputSchema = z.object({
@@ -440,7 +449,12 @@ function truncate(str: string, maxBytes: number): string {
 
 /** Resolve mereRoot and ensure infrastructure is ready. Returns {mereRoot, mereBinary, version}. */
 async function setup(
-  globalArgs: { mereVersion: string; mereBinaryPath: string; mereRoot: string },
+  globalArgs: {
+    mereVersion: string;
+    mereBinaryPath: string;
+    mereRoot: string;
+    buildCacheDir?: string;
+  },
   // deno-lint-ignore no-explicit-any
   logger: any,
   signal?: AbortSignal,
@@ -476,6 +490,12 @@ async function setup(
 
   logger.info("Ensuring mere root at {root}", { root: mereRoot });
   await ensureRoot(mereRoot, mereBinary, signal);
+  if (globalArgs.buildCacheDir) {
+    logger.info("Using shared build cache {cache}", {
+      cache: globalArgs.buildCacheDir,
+    });
+    await linkBuildCache(mereRoot, globalArgs.buildCacheDir);
+  }
 
   return { mereRoot, mereBinary, version };
 }
@@ -509,32 +529,76 @@ async function removeStaleOutputs(
   }
 }
 
-/** Run mere with a timeout and a bounded tail of each stream. */
-async function runBounded(
+/**
+ * Run mere with a timeout and a bounded tail of each stream. With `idle`, also
+ * stop it once `lastActivity` has reported nothing newer than `idle.ms` ago.
+ * A build that stops writing its log is stalled; waiting out the whole timeout
+ * only wastes the machine.
+ */
+export async function runBounded(
   binary: string,
   args: string[],
-  options: { signal?: AbortSignal; timeoutMs: number },
+  options: {
+    signal?: AbortSignal;
+    timeoutMs: number;
+    idle?: {
+      ms: number;
+      lastActivity: () => Promise<number | undefined>;
+      pollMs?: number;
+    };
+  },
 ): Promise<{
   exitCode: number;
   stdout: string;
   stderr: string;
   durationMs: number;
+  stalled: boolean;
 }> {
   const start = performance.now();
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)])
-    : AbortSignal.timeout(options.timeoutMs);
-  const output = await runCommand(binary, {
-    args,
-    stdout: "piped",
-    stderr: "piped",
-  }, signal);
-  return {
-    exitCode: output.code,
-    stdout: truncate(new TextDecoder().decode(output.stdout), MAX_OUTPUT_BYTES),
-    stderr: truncate(new TextDecoder().decode(output.stderr), MAX_OUTPUT_BYTES),
-    durationMs: Math.round(performance.now() - start),
-  };
+  const startedAt = Date.now();
+  const idleStop = new AbortController();
+  let stalled = false;
+  const signals = [AbortSignal.timeout(options.timeoutMs), idleStop.signal];
+  if (options.signal) signals.push(options.signal);
+  const signal = AbortSignal.any(signals);
+  let timer: ReturnType<typeof setInterval> | undefined;
+  if (options.idle) {
+    const { ms, lastActivity } = options.idle;
+    const pollMs = options.idle.pollMs ??
+      Math.min(60_000, Math.max(1_000, Math.floor(ms / 4)));
+    timer = setInterval(async () => {
+      const last = Math.max(
+        startedAt,
+        (await lastActivity().catch(() => undefined)) ?? 0,
+      );
+      if (!stalled && Date.now() - last > ms) {
+        stalled = true;
+        idleStop.abort();
+      }
+    }, pollMs);
+  }
+  try {
+    const output = await runCommand(binary, {
+      args,
+      stdout: "piped",
+      stderr: "piped",
+    }, signal);
+    return {
+      exitCode: output.code,
+      stdout: truncate(
+        new TextDecoder().decode(output.stdout),
+        MAX_OUTPUT_BYTES,
+      ),
+      stderr: truncate(
+        new TextDecoder().decode(output.stderr),
+        MAX_OUTPUT_BYTES,
+      ),
+      durationMs: Math.round(performance.now() - start),
+      stalled,
+    };
+  } finally {
+    if (timer !== undefined) clearInterval(timer);
+  }
 }
 
 /** Extract the canonical 64-character BLAKE3 digest from `mere dev hash` output. */
@@ -551,7 +615,7 @@ export function parseBlake3Output(output: string): string {
 /** Model definition for mere recipe development workflows. */
 export const model = {
   type: "@jeremy/mere-dev",
-  version: "2026.12.14.1",
+  version: "2026.12.19.1",
   description:
     "Mere recipe development workflow: build recipes, hash sources, and read build logs. " +
     "Invokes mere directly without a shell wrapper and supports local binary overrides.",
@@ -629,6 +693,14 @@ export const model = {
       upgradeAttributes: (
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2026.12.19.1",
+      description:
+        "A root can link its build cache to a persistent directory (buildCacheDir, empty by default), build takes idleMinutes to stop a stalled build, and noCache now defaults to false. Existing globalArguments are unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => ({ buildCacheDir: "", ...old }),
     },
   ],
 
@@ -753,8 +825,8 @@ export const model = {
       arguments: BuildArgs,
       // deno-lint-ignore no-explicit-any
       execute: async (args: Record<string, unknown>, context: any) => {
-        const { recipe, checkoutPath, noCache, timeoutMinutes } = BuildArgs
-          .parse(args);
+        const { recipe, checkoutPath, noCache, timeoutMinutes, idleMinutes } =
+          BuildArgs.parse(args);
         const file = recipeFile(checkoutPath, recipe);
         const rel = `recipes/${recipe}/recipe.kdl`;
         const parsed = parseRecipe(await Deno.readTextFile(file), rel);
@@ -782,9 +854,21 @@ export const model = {
         context.logger.info("Executing: mere {args}", {
           args: buildArgs.join(" "),
         });
+        const startedAt = Date.now();
         const result = await runBounded(mereBinary, buildArgs, {
           signal: context.signal,
           timeoutMs: timeoutMinutes * 60_000,
+          idle: idleMinutes > 0
+            ? {
+              ms: idleMinutes * 60_000,
+              lastActivity: async () => {
+                const log = await latestBuildLog(mereRoot, tuple, startedAt);
+                return log
+                  ? (await Deno.stat(log)).mtime?.getTime()
+                  : undefined;
+              },
+            }
+            : undefined,
         });
         const tail =
           (result.stdout + (result.stderr ? "\n" + result.stderr : ""))
@@ -793,9 +877,13 @@ export const model = {
           ? await findOutputDir(outputsRoot, tuple)
           : undefined;
         const outputs = outputDir ? await listOutputs(outputDir) : [];
-        const { failingPhase, errorLine } = result.exitCode === 0
+        const diagnosed = result.exitCode === 0
           ? { failingPhase: "", errorLine: "" }
           : diagnose(tail);
+        const failingPhase = diagnosed.failingPhase;
+        const errorLine = result.stalled
+          ? `build.log did not change for ${idleMinutes} minutes, so the build was stopped; phases that completed stay in the build cache`
+          : diagnosed.errorLine;
         const handles = [];
         const logPath = await latestBuildLog(
           mereRoot,

@@ -91,6 +91,14 @@ the delivery commits the new state again. A recipe without a `smoke.json` is
 built and validated and its evidence records that no smoke test was required, so
 declare one in the same pull request to have the installed package tested.
 
+The build runs in a private root, but its build cache is shared with every other
+lifecycle run (`.swamp/mere-dev/cache`). A build that fails or is stopped keeps
+the phases it completed, so resuming the run restores them and starts over at
+the phase that did not finish. `buildIdleMinutes` (default 60, 0 turns it off)
+stops a build whose log has not changed for that long, and `noCache=true` skips
+cache reads for one run. Pass `buildTimeoutMinutes` for a recipe, such as
+firefox, that needs more than an hour.
+
 The evidence is verified against the policy on `origin/main`, which pins the
 workflow fingerprint of `@jeremy/mere-dev`. After a new `@jeremy/mere-dev`
 release, merge the policy approval for its fingerprint first; until then the

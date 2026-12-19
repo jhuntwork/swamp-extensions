@@ -54,6 +54,7 @@ function fixture(hasSmoke: boolean) {
       tree: "b".repeat(40),
       mereSha256: "c".repeat(64),
       workspace: "/tmp/run",
+      buildCacheDir: "/tmp/cache",
       hasSmoke,
       arch: "x86_64" as const,
     },

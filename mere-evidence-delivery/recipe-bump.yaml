@@ -46,6 +46,16 @@ inputs:
       maximum: 240
       default: 60
       description: Minutes before the build is stopped. Large recipes such as firefox need more than the default.
+    buildIdleMinutes:
+      type: integer
+      minimum: 0
+      maximum: 240
+      default: 60
+      description: Stop the build when its build.log has not changed for this many minutes. 0 turns the watchdog off. Phases that completed stay in the shared build cache.
+    noCache:
+      type: boolean
+      default: false
+      description: Skip build-cache reads. Fresh results still update the shared cache.
     reviewNotes:
       type: boolean
       default: true
@@ -259,6 +269,8 @@ jobs:
             prBinding: ${{ inputs.prBinding }}
             expectedAuthorEmail: ${{ inputs.expectedAuthorEmail }}
             buildTimeoutMinutes: ${{ inputs.buildTimeoutMinutes }}
+            buildIdleMinutes: ${{ inputs.buildIdleMinutes }}
+            noCache: ${{ inputs.noCache }}
         dependsOn: []
         weight: 0
         allowFailure: false

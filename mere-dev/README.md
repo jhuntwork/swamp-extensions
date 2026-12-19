@@ -47,8 +47,11 @@ swamp model method run mere-dev build \
 The `build-result` record holds the package archives (file name, package,
 content id, sha256, size), the exported directory's arch suffix (`x86_64`,
 `any`, or `unknown` for a recipe with no `archs` line), the duration, and on
-failure the failing phase and error line. `noCache` (default true) passes
-`--no-cache`, as CI does.
+failure the failing phase and error line. `noCache` (default false) passes
+`--no-cache`, which skips cache reads for that run; fresh results still update
+the cache. `idleMinutes` (default 0, off) stops a build whose `build.log` has
+not changed for that long and records that in the error line. A completed phase
+stays in the build cache, so running the same request again resumes from there.
 
 ### validate and importOutputs
 
@@ -269,12 +272,11 @@ snapshot, set `dependenciesPath` to its directory (`repo.db`, `repo.db.sig`, and
 the archives in `packages/`). The `buildTimeoutMinutes` input defaults to 15
 (maximum 60).
 
-The guest profile holds only the candidate and its dependencies. A
-`smoke.json` that needs more, such as a shell for a package that does not depend
-on one, lists public packages in `tools`. The host adds them by name to the
-dependency request, so they and their dependencies enter the snapshot like any
-other runtime dependency, and the checkout's runner adds them to the guest
-profile.
+The guest profile holds only the candidate and its dependencies. A `smoke.json`
+that needs more, such as a shell for a package that does not depend on one,
+lists public packages in `tools`. The host adds them by name to the dependency
+request, so they and their dependencies enter the snapshot like any other
+runtime dependency, and the checkout's runner adds them to the guest profile.
 
 The workflow checks the declaration, validates and builds in a private Mere
 root, and imports every package the recipe built using a disposable development
@@ -319,6 +321,24 @@ for package outputs; configure a separate `@dataverket/cosign/signer` binding
 with a maintainer-controlled attestation key (via a vault or key provider).
 Install that signer extension separately. For offline pinned-key verification,
 configure the signer with `tlog=false`.
+
+Each run builds in its own private Mere root, so the store, repositories and
+outputs the statement covers belong to that run alone. The build cache is the
+exception. Mere keys it by content (phase, script, environment, source tree,
+dependency profile and in-namespace working directory, not the host root), so
+the workflow links every root's `mere/dev/cache` to `.swamp/mere-dev/cache`. A
+later run restores fetched sources, unpacked trees, dependency profiles and
+completed phases from it, and a build that was stopped resumes at the first
+phase that did not finish. Mere has no mid-phase resume, so a stopped `build`
+phase starts over. Restored archives are checked against their hashes, and the
+smoke test runs on the exact archive each time, so the statement is the same
+whether a phase ran or was restored. Pass `noCache=true` to skip cache reads for
+one run. `buildIdleMinutes` (default 60, 0 turns it off) stops a build whose log
+has stopped changing instead of waiting for `buildTimeoutMinutes`.
+
+The shared cache grows without a limit. Evict it with `mere dev clean --cache`
+against a root that links it, or remove `.swamp/mere-dev/cache` when no build is
+running.
 
 The last step signs a statement derived from this run's successful validation,
 build and optional smoke records. `lifecycle-statement` points to the statement
@@ -380,6 +400,7 @@ A workflow run leaves state in three places, and each has an owner and an end:
 | Run repository `dev/repo/run-*`, the build's export in `dev/outputs`, its workspaces in `dev/build` | `importOutputs`, `build`                            | `discardBuild`, as soon as the build's packages are tested, pass or fail. A failed build is not reached, so its workspace stays for diagnosis. |
 | Per-run worktree `.swamp/mere/worktrees/bump-*` and its local branch                                | `recipe-bump` (in `@jeremy/mere-evidence-delivery`) | The `cleanup` job, once the pull request exists. The pushed branch is not affected.                                                            |
 | Smoke and lifecycle evidence under `.swamp/mere-dev/`, cached sources in `.swamp/mere/downloads`    | the smoke and bump workflows                        | `recipe-gc`, by age. A signed lifecycle run's private build root is removed as soon as its statement is signed.                                |
+| Shared build cache `.swamp/mere-dev/cache`                                                          | lifecycle builds                                    | Nothing yet. Evict it with `mere dev clean --cache` or remove it when no build is running.                                                     |
 
 State a run did not remove, because it failed or was cancelled, is removed by
 `recipe-gc`. It reports by default and removes only with `apply`:
