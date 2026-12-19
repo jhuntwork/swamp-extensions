@@ -15,6 +15,16 @@ inputs:
       maximum: 240,
       default: 60,
     }
+    buildIdleMinutes:
+      type: integer
+      minimum: 0
+      maximum: 240
+      default: 60
+      description: Stop the build when its build.log has not changed for this many minutes. 0 turns the watchdog off.
+    noCache:
+      type: boolean
+      default: false
+      description: Skip build-cache reads. Fresh results still update the shared cache.
   required: [checkoutPath, recipe, mereBinaryPath, signerBinding]
 tags: {}
 jobs:
@@ -44,6 +54,7 @@ jobs:
             recipe: ${{ inputs.recipe }}
             mereBinaryPath: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.mereBinaryPath }}
             mereRoot: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.workspace + "/root" }}
+            buildCacheDir: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.buildCacheDir }}
       - name: build
         dependsOn:
           - step: validate
@@ -58,8 +69,10 @@ jobs:
             recipe: ${{ inputs.recipe }}
             mereBinaryPath: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.mereBinaryPath }}
             mereRoot: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.workspace + "/root" }}
-            noCache: true
+            buildCacheDir: ${{ data.latest("mere-evidence-" + run.id, "lifecycle-source").attributes.buildCacheDir }}
+            noCache: ${{ inputs.noCache }}
             timeoutMinutes: ${{ inputs.buildTimeoutMinutes }}
+            idleMinutes: ${{ inputs.buildIdleMinutes }}
       - name: import
         dependsOn:
           - step: build

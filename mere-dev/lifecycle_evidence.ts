@@ -17,6 +17,7 @@ const source = inputs.extend({
   tree,
   mereSha256: sha,
   workspace: absolute,
+  buildCacheDir: absolute,
   hasSmoke: z.boolean(),
   arch: z.enum(["x86_64", "aarch64"]),
 });
@@ -298,6 +299,15 @@ export const extension = {
           dir: parent,
           prefix: "run-",
         });
+        // Roots are private and removed after signing. The build cache is not:
+        // Mere keys it by content, so every run's root links the same directory
+        // and a rerun restores what an earlier run completed.
+        const buildCacheDir = join(
+          ctx.repoDir,
+          ".swamp",
+          "mere-dev",
+          "cache",
+        );
         const handle = await ctx.writeResource(
           "lifecycleSource",
           "lifecycle-source",
@@ -308,6 +318,7 @@ export const extension = {
             tree: gitTree,
             arch,
             workspace,
+            buildCacheDir,
             hasSmoke,
             mereSha256,
           },

@@ -40,6 +40,13 @@ inputs:
       maximum: 240,
       default: 60,
     }
+    buildIdleMinutes: {
+      type: integer,
+      minimum: 0,
+      maximum: 240,
+      default: 60,
+    }
+    noCache: { type: boolean, default: false }
   required: [
     checkoutPath,
     recipe,
@@ -148,6 +155,8 @@ jobs:
             mereBinaryPath: ${{ inputs.mereBinaryPath }}
             signerBinding: ${{ inputs.signerBinding }}
             buildTimeoutMinutes: ${{ inputs.buildTimeoutMinutes }}
+            buildIdleMinutes: ${{ inputs.buildIdleMinutes }}
+            noCache: ${{ inputs.noCache }}
       - name: publish-proof
         dependsOn:
           - step: validate-once

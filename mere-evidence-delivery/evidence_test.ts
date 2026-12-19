@@ -328,6 +328,8 @@ Deno.test("merelinux-change builds nothing itself and hands the approved edit to
       "cosignBinary",
       "signerBinding",
       "buildTimeoutMinutes",
+      "buildIdleMinutes",
+      "noCache",
     ]
   ) {
     assertEquals(inputs[key], `\${{ inputs.${key} }}`, key);
