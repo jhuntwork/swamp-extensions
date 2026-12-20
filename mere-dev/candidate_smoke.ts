@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { z } from "npm:zod@4.1.12";
-import { parseFingerprint } from "./lib/build.ts";
+import { findOutputDir, parseFingerprint } from "./lib/build.ts";
 import { discardTree as discardBuildRoot } from "./lib/discard.ts";
 import { runCommand } from "./lib/runner.ts";
 import { parseRecipe } from "./lib/kdl.ts";
@@ -22,20 +22,24 @@ const inspected = z.object({
   recipeDir: absolute,
   recipeSha256: sha,
   declarationSha256: sha,
-  package: packageName,
+  /** Every package the recipe builds; the declaration has one check for each. */
+  packages: z.array(packageName).min(1),
   /** Public packages the declaration adds to the guest profile, such as a shell. */
   tools: z.array(packageName).optional(),
+});
+/** One package of the candidate build and its archive. */
+const candidateArchive = z.object({
+  package: packageName,
+  archive: absolute,
+  archiveSha256: sha,
 });
 const smokeArtifact = z.object({
   workspace: absolute,
   repository: absolute,
   publicKey: absolute,
-  archive: absolute,
-  archiveSha256: sha,
   versionRelease: z.string(),
-  /** Other packages of the same build that the candidate repository carries. */
-  companions: z.array(z.object({ package: packageName, archiveSha256: sha }))
-    .default([]),
+  /** Every package of the build, each installed and checked by the smoke test. */
+  packages: z.array(candidateArchive).min(1),
 });
 const candidate = smokeArtifact.extend({ signingHomeRemoved: z.literal(true) });
 const inspectionArgs = inspected.pick({
@@ -180,33 +184,6 @@ async function retainBuildLog(root: string, workspace: string) {
   }
 }
 
-async function selectArchive(root: string, name: string) {
-  const outputs = join(root, "mere", "dev", "outputs");
-  const matches: { archive: string; versionRelease: string }[] = [];
-  for await (const dir of Deno.readDir(outputs)) {
-    if (!dir.isDirectory) continue;
-    for await (const file of Deno.readDir(join(outputs, dir.name))) {
-      if (!file.isFile || !file.name.startsWith(`${name}-`)) continue;
-      const match =
-        /^([A-Za-z0-9._+~:-]+-[0-9]+)-x86_64-[0-9a-f]{64}\.pkg\.tar\.zst$/.exec(
-          file.name.slice(name.length + 1),
-        );
-      if (match) {
-        matches.push({
-          archive: join(outputs, dir.name, file.name),
-          versionRelease: match[1],
-        });
-      }
-    }
-  }
-  if (matches.length !== 1) {
-    throw new Error(
-      `Expected one x86_64 archive for ${name}, found ${matches.length}`,
-    );
-  }
-  return matches[0];
-}
-
 async function inspectDeclaration(
   args: z.infer<typeof inspectionArgs>,
   context: Context,
@@ -237,16 +214,18 @@ async function inspectDeclaration(
       context,
     );
     const declaration = join(recipeDir, "smoke.json");
-    const { package: output, tools } = JSON.parse(
-      await Deno.readTextFile(declaration),
-    );
+    const spec = JSON.parse(await Deno.readTextFile(declaration));
+    // The runner validated that the checks cover every package of the recipe.
+    const checks: { package: string }[] = Array.isArray(spec.checks)
+      ? spec.checks
+      : [{ package: spec.package }];
     return inspected.parse({
       ...args,
       checkoutPath,
       recipeDir,
       mereBinaryPath,
-      package: output,
-      tools: tools ?? [],
+      packages: checks.map((check) => check.package).sort(),
+      tools: spec.tools ?? [],
       mereBinarySha256: await digest(mereBinaryPath),
       recipeSha256: await digest(join(recipeDir, "recipe.kdl")),
       declarationSha256: await digest(declaration),
@@ -318,14 +297,13 @@ export function candidateSet(
 
 /**
  * Repository priority only breaks ties, so a package of this build could still
- * resolve to a public one with another version or release. Require that every
- * package of the build that the resolution used has the candidate's content
- * hash, and that the smoked package is among them.
+ * resolve to a public one with another version or release. Every package of
+ * the build is requested, so require that each is in the resolution with the
+ * candidate's content hash.
  */
 export function assertCandidatesResolved(
   profile: string,
   members: CandidatePackage[],
-  smoked: string,
 ): void {
   const used = new Map<string, string>();
   for (const line of profile.split("\n")) {
@@ -336,33 +314,70 @@ export function assertCandidatesResolved(
   }
   for (const member of members) {
     const hash = used.get(member.name);
-    if (hash !== undefined && hash !== member.contentHash) {
+    if (hash === undefined) {
+      throw new Error(
+        `Dependency resolution did not select the candidate package ${member.name}`,
+      );
+    }
+    if (hash !== member.contentHash) {
       throw new Error(
         `Dependency resolution used a different ${member.name} than this build`,
       );
     }
   }
-  const expected = members.find((member) => member.name === smoked);
-  if (!expected || used.get(smoked) !== expected.contentHash) {
-    throw new Error(
-      "Dependency resolution did not select the candidate package",
-    );
-  }
 }
 
 /**
  * The profile resolved on the host to find what the guest must be able to
- * install: the candidate pinned by content hash, then any declared tools by
- * name, which resolve from the public repository like its dependencies do.
+ * install: every package of the build pinned by content hash, then any
+ * declared tools by name, which resolve from the public repository like the
+ * build's dependencies do.
  */
 export function dependencyRequest(
-  candidate: string,
-  contentHash: string,
+  members: readonly { name: string; contentHash: string }[],
   tools: readonly string[],
 ): string {
-  return `profile {\n package "${candidate}" content-hash="${contentHash}"\n${
-    tools.map((tool) => ` package "${tool}"\n`).join("")
-  }}\n`;
+  return `profile {\n${
+    members.map((member) =>
+      ` package "${member.name}" content-hash="${member.contentHash}"\n`
+    ).join("")
+  }${tools.map((tool) => ` package "${tool}"\n`).join("")}}\n`;
+}
+
+/**
+ * The build's packages as the signed metadata names them, matched one to one
+ * with the recorded archives: same names, and each archive at the path the
+ * metadata gives with the recorded SHA-256.
+ */
+async function membersMatch(
+  built: z.infer<typeof smokeArtifact>,
+): Promise<CandidatePackage[]> {
+  const members = candidateSet(
+    join(built.repository, "repo.db"),
+    built.versionRelease,
+  );
+  const recorded = new Map(built.packages.map((item) => [item.package, item]));
+  if (
+    recorded.size !== built.packages.length ||
+    members.length !== recorded.size ||
+    members.some((member) => !recorded.has(member.name))
+  ) {
+    throw new Error(
+      "The candidate repository does not hold exactly the recorded packages",
+    );
+  }
+  for (const member of members) {
+    const item = recorded.get(member.name)!;
+    if (
+      item.archive !== join(built.repository, "packages", member.fileName) ||
+      await digest(item.archive) !== item.archiveSha256
+    ) {
+      throw new Error(
+        `The archive of ${member.name} is not the one the repository metadata names`,
+      );
+    }
+  }
+  return members;
 }
 
 async function prepareDependencyMirror(
@@ -375,17 +390,7 @@ async function prepareDependencyMirror(
   const root = join(attempt, "resolve-root");
   const mirror = join(attempt, "dependency-snapshot");
   // Identity comes from the repository metadata, not from file names.
-  const members = candidateSet(
-    join(built.repository, "repo.db"),
-    built.versionRelease,
-  );
-  const smoked = members.find((member) => member.name === input.package);
-  if (!smoked || basename(built.archive) !== smoked.fileName) {
-    throw new Error(
-      "Cannot resolve dependencies: the candidate archive is not the one the repository metadata names",
-    );
-  }
-  const name = smoked.fileName;
+  const members = await membersMatch(built);
   const candidateNames = new Set(members.map((member) => member.fileName));
   const mere = (step: string, args: string[], ms = 90_000) =>
     execute(
@@ -401,7 +406,6 @@ async function prepareDependencyMirror(
     // `mere dev import` already stored every package of the build in this
     // repository, so it is the candidate repository as it is.
     const local = built.repository;
-    const contentHash = smoked.contentHash;
     await mere("deps-init", ["store", "init"]);
     const mereDir = join(root, "mere");
     const key = join(mereDir, "keys", "candidate.pub");
@@ -425,7 +429,7 @@ async function prepareDependencyMirror(
     const profile = join(attempt, "dependency-request.kdl");
     await Deno.writeTextFile(
       profile,
-      dependencyRequest(input.package, contentHash, input.tools ?? []),
+      dependencyRequest(members, input.tools ?? []),
     );
     await mere("deps-resolve", [
       "profile",
@@ -441,17 +445,18 @@ async function prepareDependencyMirror(
       "root",
       "profile.kdl",
     );
-    assertCandidatesResolved(
-      await Deno.readTextFile(resolved),
-      members,
-      input.package,
-    );
+    assertCandidatesResolved(await Deno.readTextFile(resolved), members);
     const cache = join(mereDir, "cache");
     const packages = join(cache, "packages");
-    if (await digest(join(packages, name)) !== built.archiveSha256) {
-      throw new Error(
-        "Dependency resolution did not use the recorded candidate archive",
-      );
+    for (const item of built.packages) {
+      if (
+        await digest(join(packages, basename(item.archive))) !==
+          item.archiveSha256
+      ) {
+        throw new Error(
+          `Dependency resolution did not use the recorded candidate archive of ${item.package}`,
+        );
+      }
     }
     const official = [];
     for await (const entry of Deno.readDir(join(cache, "repos"))) {
@@ -505,6 +510,41 @@ async function prepareDependencyMirror(
   }
 }
 
+/**
+ * Each package must have its own passing check in the guest's serial log, so
+ * a run that covered fewer packages than the build cannot count as a pass.
+ */
+export async function checksPassed(
+  serialLog: string,
+  packages: readonly { package: string }[],
+): Promise<void> {
+  const results = new Map<string, string>();
+  for (const line of (await Deno.readTextFile(serialLog)).split("\n")) {
+    const match =
+      /^CANDIDATE_CHECK package=([a-z0-9][a-z0-9._+-]*) exit=([0-9]+)\r?$/
+        .exec(line);
+    if (!match) continue;
+    if (results.has(match[1])) {
+      throw new Error(`The guest reported ${match[1]} more than once`);
+    }
+    results.set(match[1], match[2]);
+  }
+  for (const { package: name } of packages) {
+    if (results.get(name) !== "0") {
+      throw new Error(
+        results.has(name)
+          ? `The check of ${name} failed in the guest (exit ${
+            results.get(name)
+          })`
+          : `The guest did not check ${name}`,
+      );
+    }
+  }
+  if (results.size !== packages.length) {
+    throw new Error("The guest checked packages that are not in this build");
+  }
+}
+
 export const extension = {
   type: "@jeremy/mere-dev",
   resources: {
@@ -539,7 +579,11 @@ export const extension = {
       schema: z.object({
         ok: z.boolean(),
         resultsPath: absolute,
-        archiveSha256: sha,
+        /** Every package the run installed and checked, with its archive SHA-256. */
+        packages: z.array(
+          z.object({ package: packageName, archiveSha256: sha }),
+        )
+          .min(1),
         serialLogPath: absolute.optional(),
         resolvedProfilePath: absolute.optional(),
         dependencySnapshot: dependencySnapshot.optional(),
@@ -562,10 +606,10 @@ export const extension = {
         });
         const value = await inspectDeclaration(args, context);
         context.logger?.info(
-          "Validated smoke declaration for {recipe}; candidate output is {package}",
+          "Validated smoke declaration for {recipe}; checks cover {packages}",
           {
             recipe: value.recipe,
-            package: value.package,
+            packages: value.packages.join(", "),
           },
         );
         return {
@@ -708,12 +752,16 @@ export const extension = {
             recipe,
             mereBinaryPath: build.mereBinaryPath,
           }, context);
-          const outputs = build.outputs.filter((out) =>
-            out.package === input.package
-          );
-          if (outputs.length !== 1) {
+          const built = [...new Set(build.outputs.map((out) => out.package))]
+            .sort();
+          if (
+            built.length !== build.outputs.length ||
+            built.join("\n") !== input.packages.join("\n")
+          ) {
             throw new Error(
-              `Smoke declaration must name exactly one built output; found ${outputs.length} for ${input.package}`,
+              `Smoke checks must cover every built package; built ${
+                built.join(", ")
+              }, checked ${input.packages.join(", ")}`,
             );
           }
           const versionRelease = `${build.version}-${build.release}`;
@@ -731,12 +779,9 @@ export const extension = {
             join(repositoryPath, "repo.db"),
             versionRelease,
           );
-          const smoked = members.find((member) =>
-            member.name === input.package
-          );
-          if (!smoked) {
+          if (members.length !== build.outputs.length) {
             throw new Error(
-              "Declared smoke test requires an x86_64 candidate archive",
+              "Declared smoke test requires an x86_64 candidate archive of every built package",
             );
           }
           const recorded = new Map(
@@ -756,8 +801,6 @@ export const extension = {
               );
             }
           }
-          const archive = join(repositoryPath, "packages", smoked.fileName);
-          const output = { sha256: recorded.get(smoked.name)! };
           const home = Deno.env.get("HOME");
           if (!home) {
             throw new Error(
@@ -777,13 +820,10 @@ export const extension = {
               workspace: await workspace(),
               repository: repositoryPath,
               publicKey,
-              archive,
-              archiveSha256: output.sha256,
               versionRelease,
-              companions: members.filter((member) => member !== smoked).map((
-                member,
-              ) => ({
+              packages: members.map((member) => ({
                 package: member.name,
+                archive: join(repositoryPath, "packages", member.fileName),
                 archiveSha256: recorded.get(member.name)!,
               })),
             },
@@ -806,7 +846,7 @@ export const extension = {
     },
     buildSignedCandidate: {
       description:
-        "Build a recipe and import all of its packages with a disposable signing key, naming one as the smoke candidate; remove the private home before returning.",
+        "Build a recipe and import all of its packages with a disposable signing key for the smoke test; remove the private home before returning.",
       arguments: z.object({
         input: inspected,
         timeoutMinutes: z.number().int().min(1).max(60),
@@ -858,7 +898,6 @@ export const extension = {
             timeoutMinutes * 60_000,
           );
           await sameInputs(input);
-          const selected = await selectArchive(root, input.package);
           // With no archive arguments `mere dev import` imports every output
           // of the build, so a recipe's packages stay together.
           await mere("import", ["dev", "import", "local"]);
@@ -871,44 +910,56 @@ export const extension = {
             join(root, "mere", "dev", "repo", "local"),
             repository,
           );
-          // Identity comes from the signed metadata. Every imported package
-          // must be byte-identical to the build output it came from.
+          // Identity comes from the signed metadata, never from file names.
+          // The recipe's version and release name the build; sameInputs
+          // checked the recipe just after it.
+          const parsed = parseRecipe(
+            await Deno.readTextFile(recipe),
+            `recipes/${input.recipe}/recipe.kdl`,
+          );
+          const versionRelease = `${parsed.version}-${parsed.release}`;
           const members = candidateSet(
             join(repository, "repo.db"),
-            selected.versionRelease,
+            versionRelease,
           );
-          const smoked = members.find((member) =>
-            member.name === input.package
-          );
-          if (!smoked || smoked.fileName !== basename(selected.archive)) {
+          const names = members.map((member) => member.name).sort();
+          if (names.join("\n") !== input.packages.join("\n")) {
             throw new Error(
-              "Repository metadata does not name the selected archive",
+              `The build produced ${
+                names.join(", ")
+              }, but the smoke checks cover ${input.packages.join(", ")}`,
             );
           }
-          const sources = dirname(selected.archive);
-          const digests = new Map<string, string>();
-          for (const member of members) {
-            const imported = await digest(
-              join(repository, "packages", member.fileName),
+          // Every imported package must be byte-identical to the build
+          // output it came from.
+          const sources = await findOutputDir(
+            join(root, "mere", "dev", "outputs"),
+            `${parsed.name}-${versionRelease}`,
+          );
+          if (!sources) {
+            throw new Error(
+              `The build left no output directory for ${parsed.name} ${versionRelease}`,
             );
+          }
+          const packages = [];
+          for (const member of members) {
+            const archive = join(repository, "packages", member.fileName);
+            const imported = await digest(archive);
             if (imported !== await digest(join(sources, member.fileName))) {
               throw new Error("Import changed the candidate archive");
             }
-            digests.set(member.name, imported);
+            packages.push({
+              package: member.name,
+              archive,
+              archiveSha256: imported,
+            });
           }
           result = {
             workspace: dir,
             repository,
             publicKey,
-            archive: join(repository, "packages", smoked.fileName),
-            archiveSha256: digests.get(smoked.name)!,
-            versionRelease: selected.versionRelease,
-            companions: members.filter((member) => member !== smoked).map((
-              member,
-            ) => ({
-              package: member.name,
-              archiveSha256: digests.get(member.name)!,
-            })),
+            versionRelease,
+            packages,
           };
         } finally {
           await Deno.remove(home, { recursive: true });
@@ -919,11 +970,10 @@ export const extension = {
           }
         }
         context.logger?.info(
-          "Signed candidate {package} {version}; removed the private signing home and build root",
+          "Signed candidate {packages} {version}; removed the private signing home and build root",
           {
-            package: input.package,
+            packages: input.packages.join(", "),
             version: result.versionRelease,
-            archiveSha256: result.archiveSha256,
           },
         );
         return {
@@ -938,7 +988,7 @@ export const extension = {
     },
     smokeSignedCandidate: {
       description:
-        "Run the recipe-local offline QEMU probe against the recorded signed archive.",
+        "Run the recipe-local offline QEMU probe against every recorded signed archive of the build.",
       arguments: z.object({
         input: inspected,
         built: smokeArtifact,
@@ -952,14 +1002,23 @@ export const extension = {
         },
         context: Context,
       ) => {
-        context.logger?.info("Testing {package} {version} in offline QEMU", {
-          package: input.package,
+        context.logger?.info("Testing {packages} {version} in offline QEMU", {
+          packages: input.packages.join(", "),
           version: built.versionRelease,
-          archiveSha256: built.archiveSha256,
         });
         await sameInputs(input);
-        if (await digest(built.archive) !== built.archiveSha256) {
-          throw new Error("Candidate archive changed after build");
+        const recorded = built.packages.map((item) => item.package).sort();
+        if (recorded.join("\n") !== input.packages.join("\n")) {
+          throw new Error(
+            "The signed candidate does not hold exactly the declared packages",
+          );
+        }
+        for (const item of built.packages) {
+          if (await digest(item.archive) !== item.archiveSha256) {
+            throw new Error(
+              `Candidate archive of ${item.package} changed after build`,
+            );
+          }
         }
         const attempt = await Deno.makeTempDir({
           dir: built.workspace,
@@ -974,8 +1033,8 @@ export const extension = {
         try {
           if (!dependenciesPath) {
             context.logger?.info(
-              "Resolving public runtime dependencies for {package}",
-              { package: input.package },
+              "Resolving public runtime dependencies for {packages}",
+              { packages: input.packages.join(", ") },
             );
             snapshot = await prepareDependencyMirror(
               input,
@@ -1001,21 +1060,22 @@ export const extension = {
               built.publicKey,
               input.recipeDir,
               built.versionRelease,
-              built.archiveSha256,
               ...(dependenciesPath ? ["--deps", dependenciesPath] : []),
-              ...built.companions.flatMap((
-                companion,
-              ) => [
-                "--companion",
-                `${companion.package}:${companion.archiveSha256}`,
+              // A runner that tests only one package rejects --package.
+              ...built.packages.flatMap((item) => [
+                "--package",
+                `${item.package}:${item.archiveSha256}`,
               ]),
             ],
             home,
             attempt,
             "qemu",
-            420_000,
+            // The runner gives the guest 180 seconds plus the checks' declared
+            // time, at most 600 seconds; leave room for preparing the image.
+            1_080_000,
             context,
           );
+          await checksPassed(join(resultsPath, "serial.log"), built.packages);
         } catch (error) {
           failure = error;
         } finally {
@@ -1044,16 +1104,22 @@ export const extension = {
           {
             ok: failure === undefined,
             resultsPath,
-            archiveSha256: built.archiveSha256,
+            packages: built.packages.map((item) => ({
+              package: item.package,
+              archiveSha256: item.archiveSha256,
+            })),
             ...(snapshot ? { dependencySnapshot: snapshot } : {}),
             ...evidence,
           },
         );
-        context.logger?.info("Candidate smoke result for {package}: {status}", {
-          package: input.package,
-          status: failure === undefined ? "passed" : "failed",
-          resultsPath,
-        });
+        context.logger?.info(
+          "Candidate smoke result for {packages}: {status}",
+          {
+            packages: input.packages.join(", "),
+            status: failure === undefined ? "passed" : "failed",
+            resultsPath,
+          },
+        );
         if (failure !== undefined) throw failure;
         return { dataHandles: [handle] };
       },

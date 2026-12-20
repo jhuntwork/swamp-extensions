@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   assertCandidatesResolved,
   candidateSet,
+  checksPassed,
   dependencyRequest,
   extension,
 } from "./candidate_smoke.ts";
@@ -75,7 +76,7 @@ Deno.test("candidate identity comes from the repository metadata, x86_64 only", 
   }
 });
 
-Deno.test("a resolution that uses a public sibling of this build is rejected", () => {
+Deno.test("every package of the build must resolve to this build's content", () => {
   const members = [
     {
       name: "dbus",
@@ -99,44 +100,76 @@ Deno.test("a resolution that uses a public sibling of this build is rejected", (
       }" requested=#false`,
       ...(libdbus
         ? [
-          `    package "libdbus" version="1.16.6" release=1 content-hash="${libdbus}" requested=#false`,
+          `    package "libdbus" version="1.16.6" release=1 content-hash="${libdbus}" requested=#true`,
         ]
         : []),
       "}",
     ].join("\n");
-  assertCandidatesResolved(
-    profile("b".repeat(64), "d".repeat(64)),
-    members,
-    "dbus",
+  assertCandidatesResolved(profile("b".repeat(64), "d".repeat(64)), members);
+  // Every package is requested, so a missing one is a failure.
+  assertThrows(
+    () => assertCandidatesResolved(profile("b".repeat(64)), members),
+    Error,
+    "did not select the candidate package libdbus",
   );
-  // A sibling the resolution did not need is fine.
-  assertCandidatesResolved(profile("b".repeat(64)), members, "dbus");
   assertThrows(
     () =>
       assertCandidatesResolved(
         profile("b".repeat(64), "7".repeat(64)),
         members,
-        "dbus",
       ),
     Error,
     "different libdbus",
   );
   assertThrows(
-    () => assertCandidatesResolved(profile("8".repeat(64)), members, "dbus"),
+    () =>
+      assertCandidatesResolved(
+        profile("8".repeat(64), "d".repeat(64)),
+        members,
+      ),
     Error,
     "different dbus",
   );
-  assertThrows(
-    () =>
-      assertCandidatesResolved(
-        'profile {\n    package "expat" version="2" release=1 content-hash="' +
-          "9".repeat(64) + '" requested=#true\n}',
-        members,
-        "dbus",
-      ),
-    Error,
-    "did not select the candidate",
-  );
+});
+
+Deno.test("each package needs its own passing check in the guest log", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "mere-checks-test-" });
+  try {
+    const log = join(dir, "serial.log");
+    const packages = [{ package: "pcre2" }, { package: "pcre2-dev" }];
+    const write = (lines: readonly string[]) =>
+      Deno.writeTextFile(log, lines.map((line) => line + "\r\n").join(""));
+    await write([
+      "DINIT_BOOT_PASS",
+      "CANDIDATE_CHECK package=pcre2 exit=0",
+      "CANDIDATE_CHECK package=pcre2-dev exit=0",
+      "CANDIDATE_PACKAGE_SMOKE_PASS",
+    ]);
+    await checksPassed(log, packages);
+    const cases: [string[], string][] = [
+      [["CANDIDATE_CHECK package=pcre2 exit=0"], "did not check pcre2-dev"],
+      [[
+        "CANDIDATE_CHECK package=pcre2 exit=0",
+        "CANDIDATE_CHECK package=pcre2-dev exit=1",
+      ], "check of pcre2-dev failed"],
+      [[
+        "CANDIDATE_CHECK package=pcre2 exit=0",
+        "CANDIDATE_CHECK package=pcre2 exit=0",
+        "CANDIDATE_CHECK package=pcre2-dev exit=0",
+      ], "more than once"],
+      [[
+        "CANDIDATE_CHECK package=pcre2 exit=0",
+        "CANDIDATE_CHECK package=pcre2-dev exit=0",
+        "CANDIDATE_CHECK package=other exit=0",
+      ], "not in this build"],
+    ];
+    for (const [lines, message] of cases) {
+      await write(lines);
+      await assertRejects(() => checksPassed(log, packages), Error, message);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
 });
 
 const methods = extension.methods[0];
@@ -256,10 +289,32 @@ async function withMereFixture(
     const recipe = "extra/htop";
     const recipeDir = join(dir, "recipes", recipe);
     await Deno.mkdir(recipeDir, { recursive: true });
-    await Deno.writeTextFile(join(recipeDir, "recipe.kdl"), "fixture recipe");
+    const built = mode === "with-library" ? ["htop", "libhtop"] : ["htop"];
+    await Deno.writeTextFile(
+      join(recipeDir, "recipe.kdl"),
+      [
+        "recipe {",
+        '    name "htop"',
+        '    version "1.0"',
+        "    release 1",
+        "}",
+        ...built.flatMap((name) => [
+          `package "${name}" {`,
+          '    files "usr/"',
+          "}",
+        ]),
+        "",
+      ].join("\n"),
+    );
     await Deno.writeTextFile(
       join(recipeDir, "smoke.json"),
-      '{"package":"htop"}',
+      JSON.stringify({
+        checks: built.map((name) => ({
+          package: name,
+          argv: ["/usr/bin/true"],
+          timeoutSeconds: 1,
+        })),
+      }),
     );
     const mereBinaryPath = join(dir, "fixture-mere");
     const filename = `htop-1.0-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`;
@@ -302,14 +357,14 @@ async function withMereFixture(
         `    printf '%s' '${publicKey}' > "$HOME/.mere/keys/mere.pub" ;;`,
         '  "dev build")',
         '    test -f "$HOME/.mere/keys/mere.key"',
-        '    mkdir -p "$root/mere/dev/build/run" "$root/mere/dev/outputs/fixture"',
+        '    mkdir -p "$root/mere/dev/build/run" "$root/mere/dev/outputs/htop-1.0-1-x86_64"',
         '    printf "fixture compiler log\\n" > "$root/mere/dev/build/run/build.log"',
         mode === "build-fails"
           ? "    exit 17"
-          : `    printf '%s' '${payload}' > "$root/mere/dev/outputs/fixture/${filename}"`,
+          : `    printf '%s' '${payload}' > "$root/mere/dev/outputs/htop-1.0-1-x86_64/${filename}"`,
         ...(mode === "with-library"
           ? [
-            `    printf 'library payload' > "$root/mere/dev/outputs/fixture/${libraryFile}"`,
+            `    printf 'library payload' > "$root/mere/dev/outputs/htop-1.0-1-x86_64/${libraryFile}"`,
           ]
           : []),
         "    ;;",
@@ -338,7 +393,7 @@ async function withMereFixture(
         await Deno.readFile(join(recipeDir, "smoke.json")),
       ),
       recipe,
-      package: "htop",
+      packages: built,
     });
   } finally {
     for (const [name, old] of prior) {
@@ -386,20 +441,21 @@ Deno.test("candidate build retains exact archive and public key but discards bui
     assertEquals(saved.signingHomeRemoved, true);
     assertEquals(progress, [
       { recipe: "extra/htop" },
-      { package: "htop", version: "1.0-1", archiveSha256: saved.archiveSha256 },
+      { packages: "htop", version: "1.0-1" },
     ]);
     assertEquals(saved.repository, join(root, "repository"));
     assertEquals(saved.versionRelease, "1.0-1");
-    assertEquals(
-      saved.archiveSha256,
-      sha256(new TextEncoder().encode(payload)),
-    );
-    assertEquals(await Deno.readTextFile(String(saved.archive)), payload);
+    const [only] = saved.packages as {
+      archive: string;
+      archiveSha256: string;
+    }[];
+    assertEquals(only.archiveSha256, sha256(new TextEncoder().encode(payload)));
+    assertEquals(await Deno.readTextFile(only.archive), payload);
     assertEquals(await Deno.readTextFile(String(saved.publicKey)), publicKey);
   });
 });
 
-Deno.test("a candidate build imports every package and records the others as companions", async () => {
+Deno.test("a candidate build imports and records every package of the build", async () => {
   await withMereFixture("with-library", async (_dir, input) => {
     let saved: Record<string, unknown> | undefined;
     await methods.buildSignedCandidate.execute({ input, timeoutMinutes: 1 }, {
@@ -410,16 +466,19 @@ Deno.test("a candidate build imports every package and records the others as com
       },
     });
     assert(saved);
-    assertEquals(saved.companions, [{
-      package: "libhtop",
-      archiveSha256: sha256(new TextEncoder().encode("library payload")),
-    }]);
+    const packages = saved.packages as {
+      package: string;
+      archive: string;
+      archiveSha256: string;
+    }[];
+    assertEquals(packages.map((item) => item.package), ["htop", "libhtop"]);
     assertEquals(
-      String(saved.archive).endsWith(
-        `htop-1.0-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`,
-      ),
-      true,
+      packages[1].archiveSha256,
+      sha256(new TextEncoder().encode("library payload")),
     );
+    assert(packages[0].archive.endsWith(
+      `/htop-1.0-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`,
+    ));
   });
 });
 
@@ -495,8 +554,8 @@ Deno.test("installed smoke requires a scoped legacy test only when no declaratio
   });
 });
 
-Deno.test("installed QEMU smoke uses the recorded imported archive, not another build", async () => {
-  await withMereFixture("ok", async (dir, input) => {
+Deno.test("installed QEMU smoke uses every recorded imported archive, not another build", async () => {
+  await withMereFixture("with-library", async (dir, input) => {
     const oldHome = Deno.env.get("HOME");
     Deno.env.set("HOME", dir);
     try {
@@ -552,29 +611,47 @@ Deno.test("installed QEMU smoke uses the recorded imported archive, not another 
         writeResource: (_spec: string, _name: string, value: unknown) =>
           Promise.resolve(value),
       };
+      const declaration = JSON.parse(
+        await Deno.readTextFile(join(input.recipeDir, "smoke.json")),
+      );
       await Deno.writeTextFile(
         join(input.recipeDir, "smoke.json"),
-        '{"package":"htop","tools":["busybox"]}',
+        JSON.stringify({ ...declaration, tools: ["busybox"] }),
       );
       const result = await methods.planInstalledSmoke.execute(args, context);
       const planned = result.dataHandles[0] as {
         mode: string;
-        input: { tools?: string[] };
+        input: { tools?: string[]; packages: string[] };
         built: {
-          archive: string;
-          archiveSha256: string;
-          companions: { package: string; archiveSha256: string }[];
+          packages: {
+            package: string;
+            archive: string;
+            archiveSha256: string;
+          }[];
         };
       };
       assertEquals(planned.mode, "qemu");
       assertEquals(planned.input.tools, ["busybox"]);
-      assertEquals(planned.built.archive, archive);
-      assertEquals(planned.built.archiveSha256, args.build.outputs[0].sha256);
-      // The rest of the build travels with the smoked package, pinned by digest.
-      assertEquals(planned.built.companions, [{
+      assertEquals(planned.input.packages, ["htop", "libhtop"]);
+      // Every package of the build is tested, each pinned by digest.
+      assertEquals(planned.built.packages, [{
+        package: "htop",
+        archive,
+        archiveSha256: args.build.outputs[0].sha256,
+      }, {
         package: "libhtop",
+        archive: library,
         archiveSha256: args.build.outputs[1].sha256,
       }]);
+      await assertRejects(
+        () =>
+          methods.planInstalledSmoke.execute({
+            ...args,
+            build: { ...args.build, outputs: [args.build.outputs[0]] },
+          }, context),
+        Error,
+        "must cover every built package",
+      );
       await Deno.writeTextFile(archive, "substituted archive");
       await assertRejects(
         () => methods.planInstalledSmoke.execute(args, context),
@@ -612,14 +689,19 @@ Deno.test("candidate workflow sends the signed build record directly to smoke wi
   assert(steps[2].task.inputs.built.includes('"signed-candidate"'));
 });
 
-Deno.test("the dependency request pins the candidate and names each declared tool", () => {
-  const hash = "a".repeat(64);
+Deno.test("the dependency request pins every package of the build and names each declared tool", () => {
+  const a = "a".repeat(64);
+  const b = "b".repeat(64);
+  const members = [
+    { name: "openssl", contentHash: a },
+    { name: "openssl-dev", contentHash: b },
+  ];
   assertEquals(
-    dependencyRequest("openssl", hash, []),
-    `profile {\n package "openssl" content-hash="${hash}"\n}\n`,
+    dependencyRequest(members, []),
+    `profile {\n package "openssl" content-hash="${a}"\n package "openssl-dev" content-hash="${b}"\n}\n`,
   );
   assertEquals(
-    dependencyRequest("openssl", hash, ["busybox", "jq"]),
-    `profile {\n package "openssl" content-hash="${hash}"\n package "busybox"\n package "jq"\n}\n`,
+    dependencyRequest(members.slice(0, 1), ["busybox", "jq"]),
+    `profile {\n package "openssl" content-hash="${a}"\n package "busybox"\n package "jq"\n}\n`,
   );
 });

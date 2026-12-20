@@ -259,34 +259,36 @@ swamp workflow run @jeremy/mere-dev/recipe-candidate-smoke \
   --input mereBinaryPath=/absolute/path/to/static/mere
 ```
 
-By default, the host resolves the exact candidate with Mere against the public
-repository, then saves the verified signed metadata and only the downloaded
-runtime dependency archives. A recipe whose packages need each other, such as
-`dbus` and `libdbus`, is smoked with all of its packages in the candidate
-repository. Package identity comes from the signed repository metadata, each
-archive is pinned by its recorded SHA-256, and the run fails if the resolution
-uses a package of the build that is not the candidate's. The public dependency
-snapshot never contains a candidate archive. The temporary resolution store is
-removed before QEMU boots. The guest has no network access. To replay a
-snapshot, set `dependenciesPath` to its directory (`repo.db`, `repo.db.sig`, and
-the archives in `packages/`). The `buildTimeoutMinutes` input defaults to 15
-(maximum 60).
+The smoke test covers every package the recipe builds: `smoke.json` has one
+check for each, and the run fails if the checks and the built packages differ.
+By default, the host resolves all of the build's packages with Mere against the
+public repository, then saves the verified signed metadata and only the
+downloaded runtime dependency archives. Package identity comes from the signed
+repository metadata, each archive is pinned by its recorded SHA-256, and the run
+fails unless the resolution uses every package of the build with the candidate's
+content. The public dependency snapshot never contains a candidate archive. The
+temporary resolution store is removed before QEMU boots. The guest has no
+network access. To replay a snapshot, set `dependenciesPath` to its directory
+(`repo.db`, `repo.db.sig`, and the archives in `packages/`). The
+`buildTimeoutMinutes` input defaults to 15 (maximum 60).
 
-The guest profile holds only the candidate and its dependencies. A `smoke.json`
-that needs more, such as a shell for a package that does not depend on one,
-lists public packages in `tools`. The host adds them by name to the dependency
-request, so they and their dependencies enter the snapshot like any other
-runtime dependency, and the checkout's runner adds them to the guest profile.
+The guest profile holds the build's packages and their dependencies. A
+`smoke.json` that needs more, such as a shell or `pkg-config` for a package that
+does not depend on one, lists public packages in `tools`. The host adds them by
+name to the dependency request, so they and their dependencies enter the
+snapshot like any other runtime dependency, and the checkout's runner adds them
+to the guest profile.
 
 The workflow checks the declaration, validates and builds in a private Mere
 root, and imports every package the recipe built using a disposable development
 key. It retains the signed repository and build logs, then removes the private
 signing home and build root before booting QEMU. The checkout's runner checks
-the installed store object and exact archive SHA-256 before running the test.
-`signed-candidate` and `candidate-smoke` records point to the archive, serial
-log, resolved profile, and (when prepared automatically) the dependency snapshot
-and its checksums. Local evidence lives under `.swamp/mere-dev/candidate-smoke/`
-and is not removed when the records expire.
+each installed store object and exact archive SHA-256 before running the checks,
+and the workflow requires a passing `CANDIDATE_CHECK` line in the serial log for
+every package. `signed-candidate` and `candidate-smoke` records point to every
+archive, the serial log, resolved profile, and (when prepared automatically) the
+dependency snapshot and its checksums. Local evidence lives under
+`.swamp/mere-dev/candidate-smoke/` and is not removed when the records expire.
 
 This workflow does not use the host's Mere signing key, publish packages, or
 open a pull request. It uses the shared Mere command runner with fixed argv, a
@@ -382,7 +384,7 @@ give a `reason`, which becomes the problem field in the structured pull-request
 context. The workflow supplies the rebuild rationale separately.
 
 `recipe-installed-smoke` tests an imported build. If `smoke.json` is present,
-QEMU tests the imported archive matching that build's SHA-256, without
+QEMU tests every imported archive of that build, matched by SHA-256, without
 rebuilding it. The QEMU check requires Linux x86_64 and a static Mere binary;
 use `smokeDependenciesPath` to replay a saved snapshot instead of resolving
 against the current public repository. A missing dependency or invalid

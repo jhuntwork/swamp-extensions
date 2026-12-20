@@ -174,6 +174,21 @@ async function remoteMatches(
 }
 
 /** Extend Mere development with policy-verified evidence transport and head checks. */
+const packageName = z.string().regex(/^[a-z0-9][a-z0-9._+-]*$/);
+
+/**
+ * The packages a smoke declaration checks: its checks, or the one top-level
+ * check of a recipe that builds one package.
+ */
+export function smokePackages(spec: unknown): Set<string> {
+  const declaration = z.record(z.string(), z.unknown()).parse(spec);
+  const checks = z.array(z.object({ package: packageName }).passthrough())
+    .min(1).parse(
+      "checks" in declaration ? declaration.checks : [declaration],
+    );
+  return new Set(checks.map((check) => check.package));
+}
+
 export const extension = {
   type: "@jeremy/mere-dev",
   resources: {
@@ -305,21 +320,32 @@ export const extension = {
             JSON.parse(await Deno.readTextFile(join(policyDir, "policy.json"))),
           );
           const smokePath = `recipes/${recipe}/smoke.json`;
-          const packageAt = async (rev: string) => {
+          // A declared smoke test checks every package the recipe builds.
+          const checkedAt = async (rev: string) => {
             const entry = await git(["ls-tree", rev, "--", smokePath]);
             if (!entry) return undefined;
             if (!/^100(?:644|755) blob /.test(entry)) {
               throw new Error(`Expected a regular ${smokePath}`);
             }
-            return z.string().regex(/^[a-z0-9][a-z0-9._+-]*$/).parse(
-              JSON.parse(await git(["show", `${rev}:${smokePath}`])).package,
+            return smokePackages(
+              JSON.parse(await git(["show", `${rev}:${smokePath}`])),
             );
           };
-          const basePackage = await packageAt(policyRef);
-          const headPackage = await packageAt(identity.head);
-          if (basePackage && basePackage !== headPackage) {
+          const basePackages = await checkedAt(policyRef);
+          const headPackages = await checkedAt(identity.head);
+          if (basePackages && !headPackages) {
             throw new Error(
-              "The protected base smoke requirement cannot be removed or redirected",
+              "The protected base smoke requirement cannot be removed",
+            );
+          }
+          const dropped = [...basePackages ?? []].filter((name) =>
+            !headPackages!.has(name)
+          );
+          if (dropped.length) {
+            throw new Error(
+              `The protected base smoke checks ${
+                dropped.join(", ")
+              }; that coverage cannot be dropped`,
             );
           }
           const record = join(path, "statement.json");
@@ -348,9 +374,7 @@ export const extension = {
             policy.workflow,
             "--workflow-sha256",
             policy.workflowSha256,
-            ...(headPackage
-              ? ["--smoke-package", headPackage]
-              : ["--no-smoke-required"]),
+            headPackages ? "--smoke-required" : "--no-smoke-required",
           ], ctx);
           await command("/usr/bin/git", [
             "init",
