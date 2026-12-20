@@ -40,6 +40,8 @@ Deno.test("approved lifecycle fingerprint covers the workflow and implementation
 function fixture(hasSmoke: boolean) {
   const root = "/tmp/run/root";
   const fileName = `htop-3.5.3-1-x86_64-${"a".repeat(64)}.pkg.tar.zst`;
+  // A package whose name extends another's, as pcre2-dev extends pcre2.
+  const devName = `htop-dev-3.5.3-1-x86_64-${"9".repeat(64)}.pkg.tar.zst`;
   const stage = {
     ok: true as const,
     recipe: "extra/htop",
@@ -69,43 +71,76 @@ function fixture(hasSmoke: boolean) {
           path: `${root}/mere/dev/outputs/htop/${fileName}`,
           sha256: "d".repeat(64),
         },
+        {
+          fileName: devName,
+          path: `${root}/mere/dev/outputs/htop/${devName}`,
+          sha256: "8".repeat(64),
+        },
       ],
     },
     smoke: hasSmoke
       ? {
         ok: true as const,
         resultsPath: "/tmp/results",
-        archiveSha256: "d".repeat(64),
+        packages: [
+          { package: "htop-dev", archiveSha256: "8".repeat(64) },
+          { package: "htop", archiveSha256: "d".repeat(64) },
+        ],
       }
       : null,
   };
 }
 
-Deno.test("lifecycle evidence binds installed smoke to a build output and refuses mismatches", () => {
+Deno.test("lifecycle evidence binds installed smoke to every build output and refuses mismatches", () => {
   const data = fixture(true);
   const materials = {
     runnerSha256: "e".repeat(64),
     dependencyManifestSha256: "f".repeat(64),
   };
   const result = lifecycleStatement(data, "1".repeat(64), materials);
-  assertEquals(
-    result.predicate.smoke.archiveSha256,
-    result.subject[0].digest.sha256,
-  );
+  assertEquals(result.predicate.smoke, {
+    status: "passed",
+    runner: "recipe-smoke",
+    packages: [
+      {
+        package: "htop",
+        archive: data.build.outputs[0].fileName,
+        archiveSha256: "d".repeat(64),
+      },
+      {
+        package: "htop-dev",
+        archive: data.build.outputs[1].fileName,
+        archiveSha256: "8".repeat(64),
+      },
+    ],
+    ...materials,
+  });
+  const [htop, dev] = data.smoke!.packages;
+  for (
+    const packages of [
+      [htop],
+      [dev],
+      [htop, htop],
+      [htop, dev, { package: "extra", archiveSha256: "7".repeat(64) }],
+      [htop, { ...dev, archiveSha256: "0".repeat(64) }],
+      [htop, { ...dev, archiveSha256: htop.archiveSha256 }],
+    ]
+  ) {
+    assertThrows(
+      () =>
+        lifecycleStatement(
+          { ...data, smoke: { ...data.smoke!, packages } },
+          "1".repeat(64),
+          materials,
+        ),
+      Error,
+      "every recorded build output",
+    );
+  }
   assertThrows(
     () => lifecycleStatement({ ...data, smoke: null }, "1".repeat(64)),
     Error,
     "no passing evidence",
-  );
-  assertThrows(
-    () =>
-      lifecycleStatement(
-        { ...data, smoke: { ...data.smoke!, archiveSha256: "0".repeat(64) } },
-        "1".repeat(64),
-        materials,
-      ),
-    Error,
-    "exactly one",
   );
   assertThrows(
     () =>

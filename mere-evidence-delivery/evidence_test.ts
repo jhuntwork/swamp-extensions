@@ -1,6 +1,6 @@
 import { assertEquals, assertThrows } from "jsr:@std/assert@1.0.19";
 import { parse } from "jsr:@std/yaml@1.0.12";
-import { changes, parseStatus, reference } from "./evidence.ts";
+import { changes, parseStatus, reference, smokePackages } from "./evidence.ts";
 
 type Step = {
   name: string;
@@ -405,4 +405,30 @@ Deno.test("the scope check reads every changed file, not the collapsed git statu
   );
   assertEquals(text.includes('"changed-paths").attributes.entries.all'), true);
   assertEquals(text.includes('"status").attributes.entries'), false);
+});
+
+Deno.test("a smoke declaration names the packages it checks, in either form", () => {
+  assertEquals(
+    smokePackages({
+      tools: ["busybox"],
+      checks: [
+        { package: "pcre2", argv: ["/usr/bin/pcre2grep"], timeoutSeconds: 10 },
+        { package: "pcre2-dev", argv: ["/bin/sh"], timeoutSeconds: 10 },
+      ],
+    }),
+    new Set(["pcre2", "pcre2-dev"]),
+  );
+  assertEquals(
+    smokePackages({
+      package: "htop",
+      argv: ["/usr/bin/htop"],
+      timeoutSeconds: 1,
+    }),
+    new Set(["htop"]),
+  );
+  for (
+    const bad of [[], { checks: [] }, { checks: [{}] }, { package: "Bad" }]
+  ) {
+    assertThrows(() => smokePackages(bad));
+  }
 });

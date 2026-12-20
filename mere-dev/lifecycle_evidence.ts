@@ -43,7 +43,10 @@ const evidenceArgs = z.object({
   smoke: z.object({
     ok: z.literal(true),
     resultsPath: absolute,
-    archiveSha256: sha,
+    packages: z.array(z.object({
+      package: z.string().regex(/^[a-z0-9][a-z0-9._+-]*$/),
+      archiveSha256: sha,
+    })).min(1),
   }).nullable(),
 });
 
@@ -144,22 +147,41 @@ export function lifecycleStatement(
     names.add(archive.fileName);
     return { name: archive.fileName, digest: { sha256: archive.sha256 } };
   });
-  let smokeClaim: Record<string, string> = { status: "not-required" };
+  let smokeClaim: Record<string, unknown> = { status: "not-required" };
   if (s.hasSmoke) {
     if (!smoke || !smokeMaterials) {
       throw new Error("Declared smoke test has no passing evidence");
     }
-    const tested = subject.filter((archive) =>
-      archive.digest.sha256 === smoke.archiveSha256
-    );
-    if (tested.length !== 1) {
-      throw new Error("Smoke did not test exactly one recorded build output");
+    // Every build output is a package the smoke test installed and checked.
+    // Package names come from the smoke record, which took them from the
+    // signed repository metadata; archives are matched to subjects by digest.
+    const names = new Set(smoke.packages.map((item) => item.package));
+    const digests = new Set(smoke.packages.map((item) => item.archiveSha256));
+    const byDigest = new Map(subject.map((archive) => [
+      archive.digest.sha256,
+      archive,
+    ]));
+    if (
+      names.size !== smoke.packages.length ||
+      digests.size !== smoke.packages.length ||
+      byDigest.size !== subject.length ||
+      smoke.packages.length !== subject.length ||
+      smoke.packages.some((item) =>
+        !byDigest.get(item.archiveSha256)?.name.startsWith(`${item.package}-`)
+      )
+    ) {
+      throw new Error("Smoke did not test every recorded build output");
     }
     smokeClaim = {
       status: "passed",
       runner: "recipe-smoke",
-      archive: tested[0].name,
-      archiveSha256: smoke.archiveSha256,
+      packages: [...smoke.packages]
+        .sort((a, b) => a.package < b.package ? -1 : 1)
+        .map((item) => ({
+          package: item.package,
+          archive: byDigest.get(item.archiveSha256)!.name,
+          archiveSha256: item.archiveSha256,
+        })),
       ...smokeMaterials,
     };
   } else if (smoke) {
