@@ -688,9 +688,10 @@ async function headCommit(sourcePath: string): Promise<string | undefined> {
   return commit && /^[0-9a-f]{40,64}$/.test(commit) ? commit : undefined;
 }
 
-/** How many tests a `Build Summary:` line says there were, passing or not. */
-function testCount(buildSummary = ""): number {
-  return Number(/\b\d+\/(\d+) tests passed/.exec(buildSummary)?.[1] ?? 0);
+/** The tests a `Build Summary:` line counts: those that passed, and all. */
+function testCounts(buildSummary = ""): { passed: number; total: number } {
+  const counts = /\b(\d+)\/(\d+) tests passed/.exec(buildSummary);
+  return { passed: Number(counts?.[1] ?? 0), total: Number(counts?.[2] ?? 0) };
 }
 
 /**
@@ -733,17 +734,20 @@ async function runFocusedTests(
   );
   const expected = unnamed +
     names.filter((name) => tests.some((t) => name.includes(t))).length;
-  const ran = testCount(report.buildSummary);
-  const missed = output.success && ran < expected;
+  // Zig counts a skipped test in the total and still succeeds.
+  const { passed, total } = testCounts(report.buildSummary);
+  let problem: string | undefined;
+  if (output.success && total < expected) {
+    problem =
+      `the named tests did not all run: ${total} tests ran, but src declares ${expected} that match or have no name; a file may be missing from src/all_tests.zig`;
+  } else if (output.success && passed < total) {
+    problem = `${
+      total - passed
+    } skipped: a skipped test shows nothing about the change; Zig does not say which of the tests that match it was`;
+  }
   return {
     ...result,
-    ...(missed
-      ? {
-        success: false,
-        error:
-          `the named tests did not all run: ${ran} tests ran, but src declares ${expected} that match or have no name; a file may be missing from src/all_tests.zig`,
-      }
-      : {}),
+    ...(problem === undefined ? {} : { success: false, error: problem }),
     tests,
     ...(report.buildSummary ? { buildSummary: report.buildSummary } : {}),
     failures: report.failures,
@@ -1138,7 +1142,7 @@ export const model = {
     },
     testOnly: {
       description:
-        "Run only the named tests with `zig build test -Dtest-filter=<name>... --summary all`, for the short cycle while a change is made. Fails when a name matches no test or a named test did not run. Not a substitute for test.",
+        "Run only the named tests with `zig build test -Dtest-filter=<name>... --summary all`, for the short cycle while a change is made. Fails when a name matches no test, or a named test did not run or was skipped. Not a substitute for test.",
       arguments: FocusedTestArgsSchema,
       execute: async (
         args: z.infer<typeof FocusedTestArgsSchema>,
