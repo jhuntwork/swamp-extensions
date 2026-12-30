@@ -11,6 +11,8 @@ type ResourceName =
   | "fmt-result"
   | "build-result"
   | "test-result"
+  | "test-only-result"
+  | "test-red-result"
   | "baseline-build-result"
   | "smoke-result"
   | "review-packet";
@@ -179,6 +181,30 @@ const TestResultSchema = CommandResultSchema.extend({
   failedSteps: z.array(z.string()).optional(),
   rerun: TestRunReportSchema.optional(),
   flakyTests: z.array(z.string()).optional(),
+});
+
+const FocusedTestArgsSchema = SourcePathArgsSchema.extend({
+  tests: z.array(z.string().min(1).regex(/^[^\n\r]+$/, "one line per name"))
+    .min(1).describe(
+      'Exact names of the tests to run, as written in `test "..."`, without the file or module.',
+    ),
+});
+
+const FocusedTestResultSchema = CommandResultSchema.extend({
+  tests: z.array(z.string()),
+  buildSummary: z.string().optional(),
+  failures: z.array(TestFailureSchema).optional(),
+  errors: z.array(z.string()).optional(),
+});
+const TestRedResultSchema = FocusedTestResultSchema.extend({
+  /** How the tests are red: they ran and failed, or did not compile. */
+  redKind: z.enum(["failure", "compile"]).optional(),
+  /** Named tests that did not fail. */
+  notRed: z.array(z.string()).optional(),
+  /** The commit checked out in the candidate when the red was recorded. */
+  headCommit: z.string().optional(),
+  /** SHA-256 over the build files and everything in src and test. */
+  sourceSha256: z.string().optional(),
 });
 
 const ReviewPacketArgsSchema = SourcePathArgsSchema.extend({
@@ -352,6 +378,34 @@ export function fixedArgv(method: Method): string[] {
     case "smoke":
       return [`./${MERE_BINARY_RELATIVE_PATH}`, "describe"];
   }
+}
+
+/** The argv that runs only the named tests, one filter for each. */
+export function focusedArgv(tests: string[]): string[] {
+  return [
+    "zig",
+    "build",
+    "test",
+    ...tests.map((name) => `-Dtest-filter=${name}`),
+    "--summary",
+    "all",
+  ];
+}
+
+/** The names of the tests a Zig source declares, and how many have no name. */
+export function declaredTests(
+  source: string,
+): { names: string[]; unnamed: number } {
+  const names = [...source.matchAll(/^\s*test ("(?:[^"\\\n]|\\.)*") \{/gm)]
+    .map(([, literal]) => {
+      try {
+        return JSON.parse(literal) as string;
+      } catch {
+        // A Zig escape JSON does not have, such as \x: keep it as written.
+        return literal.slice(1, -1);
+      }
+    });
+  return { names, unnamed: [...source.matchAll(/^\s*test \{/gm)].length };
 }
 
 /** Run an exact argv in a Mere shell namespace whose working directory is the source tree. */
@@ -581,6 +635,189 @@ async function executeAndStore(
   }
 }
 
+/** Every file below `path`, or `path` itself, sorted; none if it is missing. */
+async function filesBelow(path: string): Promise<string[]> {
+  let stat: Deno.FileInfo;
+  try {
+    stat = await Deno.lstat(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return [];
+    throw error;
+  }
+  if (stat.isFile) return [path];
+  if (!stat.isDirectory) return [];
+  const found: string[] = [];
+  for await (const entry of Deno.readDir(path)) {
+    found.push(...await filesBelow(`${path}/${entry.name}`));
+  }
+  return found.sort();
+}
+
+async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** One digest for the build files and everything in src and test. */
+async function sourceDigest(sourcePath: string): Promise<string> {
+  const lines: string[] = [];
+  for (const part of ["build.zig", "build.zig.zon", "src", "test"]) {
+    for (const file of await filesBelow(`${sourcePath}/${part}`)) {
+      const digest = await sha256(await Deno.readFile(file));
+      lines.push(`${digest}  ${file.slice(sourcePath.length + 1)}`);
+    }
+  }
+  return await sha256(new TextEncoder().encode(lines.join("\n")));
+}
+
+/** The commit checked out in a clone, or undefined when it cannot be told. */
+async function headCommit(sourcePath: string): Promise<string | undefined> {
+  const read = async (name: string) => {
+    try {
+      return (await Deno.readTextFile(`${sourcePath}/.git/${name}`)).trim();
+    } catch {
+      return "";
+    }
+  };
+  const head = await read("HEAD");
+  const ref = /^ref: (.+)$/.exec(head)?.[1];
+  const commit = ref === undefined
+    ? head
+    : await read(ref) || (await read("packed-refs")).split("\n")
+      .find((line) => line.endsWith(` ${ref}`))?.split(" ")[0];
+  return commit && /^[0-9a-f]{40,64}$/.test(commit) ? commit : undefined;
+}
+
+/** How many tests a `Build Summary:` line says there were, passing or not. */
+function testCount(buildSummary = ""): number {
+  return Number(/\b\d+\/(\d+) tests passed/.exec(buildSummary)?.[1] ?? 0);
+}
+
+/**
+ * Run only the named tests. Zig passes a filter that matches nothing, because
+ * unnamed `test {}` blocks always run, so the names are checked against the
+ * source first and the number of tests that ran against what they match.
+ */
+async function runFocusedTests(
+  sourcePath: string,
+  tests: string[],
+  context: ModelContext,
+): Promise<Record<string, unknown> & { report: ZigTestReport }> {
+  await requireSourceTree(sourcePath);
+  const names: string[] = [];
+  let unnamed = 0;
+  for (const file of await filesBelow(`${sourcePath}/src`)) {
+    if (!file.endsWith(".zig")) continue;
+    const declared = declaredTests(await Deno.readTextFile(file));
+    names.push(...declared.names);
+    unnamed += declared.unnamed;
+  }
+  const unknown = tests.filter((name) => !names.includes(name));
+  if (unknown.length > 0) {
+    throw new Error(
+      `src has no test named ${
+        unknown.map((name) => JSON.stringify(name)).join(" or ")
+      }; give the exact text of test "..."`,
+    );
+  }
+  await requireMatchingZig(sourcePath, context);
+  const argv = focusedArgv(tests);
+  const start = performance.now();
+  const output = await runInShell(argv, sourcePath, context);
+  const report = parseZigTestOutput(output.stderr + "\n" + output.stdout);
+  const result = commandResult(
+    sourcePath,
+    argv,
+    output,
+    Math.round(performance.now() - start),
+  );
+  const expected = unnamed +
+    names.filter((name) => tests.some((t) => name.includes(t))).length;
+  const ran = testCount(report.buildSummary);
+  const missed = output.success && ran < expected;
+  return {
+    ...result,
+    ...(missed
+      ? {
+        success: false,
+        error:
+          `the named tests did not all run: ${ran} tests ran, but src declares ${expected} that match or have no name; a file may be missing from src/all_tests.zig`,
+      }
+      : {}),
+    tests,
+    ...(report.buildSummary ? { buildSummary: report.buildSummary } : {}),
+    failures: report.failures,
+    errors: report.errors,
+    report,
+  };
+}
+
+/** What makes a focused run a red: every named test failed, or none compiled. */
+function judgeRed(
+  tests: string[],
+  report: ZigTestReport,
+): { redKind?: "failure" | "compile"; notRed: string[] } {
+  const notRed = tests.filter((name) =>
+    !report.failures.some(({ test }) =>
+      test === name || test.endsWith(`.test.${name}`)
+    )
+  );
+  if (notRed.length === 0) return { redKind: "failure", notRed };
+  const compileError = report.errors.some((line) =>
+    /^\S[^:]*:\d+:\d+: error: /.test(line)
+  );
+  return compileError && report.failures.length === 0
+    ? { redKind: "compile", notRed: [] }
+    : { notRed };
+}
+
+async function focusedTestsAndStore(
+  method: "testOnly" | "testRed",
+  args: z.infer<typeof FocusedTestArgsSchema>,
+  context: ModelContext,
+) {
+  const identity = method === "testOnly"
+    ? "test-only-result"
+    : "test-red-result";
+  let result: Record<string, unknown>;
+  try {
+    // Taken before the run, so it describes what was compiled.
+    const source = method === "testRed"
+      ? {
+        headCommit: await headCommit(args.sourcePath),
+        sourceSha256: await sourceDigest(args.sourcePath),
+      }
+      : {};
+    const { report, ...run } = await runFocusedTests(
+      args.sourcePath,
+      args.tests,
+      context,
+    );
+    result = { ...run, ...source };
+    if (method === "testRed") {
+      const red = judgeRed(args.tests, report);
+      result = { ...result, ...red, success: red.redKind !== undefined };
+    }
+  } catch (error) {
+    result = {
+      argv: focusedArgv(args.tests),
+      sourcePath: args.sourcePath,
+      exitCode: -1,
+      stdout: "",
+      stderr: "",
+      truncated: false,
+      durationMs: 0,
+      success: false,
+      tests: args.tests,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  logCompletion(method, result, context);
+  return {
+    dataHandles: [await context.writeResource(identity, identity, result)],
+  };
+}
+
 /**
  * The changed paths a delivery of `allowedPaths` would leave behind, sorted.
  * An allowed path covers itself and, as git pathspecs do, everything below it.
@@ -628,13 +865,12 @@ export async function writeReviewPacket(
   const patchPath = `${args.sourcePath}/${REVIEW_PATCH_RELATIVE_PATH}`;
   const bytes = new TextEncoder().encode(args.patch);
   await Deno.writeFile(patchPath, bytes);
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   const packet = {
     sourcePath: args.sourcePath,
     baseSha: args.baseSha,
     patchPath,
     bytes: bytes.length,
-    sha256: [...digest].map((b) => b.toString(16).padStart(2, "0")).join(""),
+    sha256: await sha256(bytes),
     files: [...new Set(args.files)].sort(),
     outOfScope: outOfScope(args.files, args.allowedPaths),
   };
@@ -651,7 +887,7 @@ export async function writeReviewPacket(
 
 /** Log how a method's command ended, so the outcome is visible without reading the stored result. */
 function logCompletion(
-  method: Method,
+  method: Method | "testOnly" | "testRed",
   result: Record<string, unknown>,
   context: ModelContext,
 ): void {
@@ -671,6 +907,13 @@ function logCompletion(
         ? { failedSteps: result.failedSteps }
         : {}),
       ...(flaky?.length ? { flakyTests: flaky } : {}),
+      ...(result.redKind ? { redKind: result.redKind } : {}),
+      ...((result.notRed as string[] | undefined)?.length
+        ? { notRed: result.notRed }
+        : {}),
+      ...((result.errors as string[] | undefined)?.length
+        ? { errors: (result.errors as string[]).slice(0, 5) }
+        : {}),
     },
   );
 }
@@ -678,7 +921,7 @@ function logCompletion(
 /** Source-tree validation for the Mere package manager itself. */
 export const model = {
   type: "@jeremy/mere-pm-dev",
-  version: "2026.12.14.1",
+  version: "2026.12.30.1",
   description:
     "Build and validate an explicit Mere package-manager source tree using fixed Zig commands run in a Mere shell namespace, and prepare a change's patch for a read-only reviewer.",
   globalArguments: GlobalArgsSchema,
@@ -802,6 +1045,14 @@ export const model = {
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
     },
+    {
+      toVersion: "2026.12.30.1",
+      description:
+        "Add the testOnly and testRed methods, which run only the named tests. Global arguments unchanged.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
   ],
   resources: {
     "fmt-result": {
@@ -820,6 +1071,20 @@ export const model = {
       description:
         "Mere package-manager test result, with the failing tests named and, after a failure, one rerun",
       schema: TestResultSchema,
+      lifetime: "infinite" as const,
+      garbageCollection: 20,
+    },
+    "test-only-result": {
+      description:
+        "Result of running only the named tests; success means each of them ran and passed",
+      schema: FocusedTestResultSchema,
+      lifetime: "infinite" as const,
+      garbageCollection: 20,
+    },
+    "test-red-result": {
+      description:
+        "Evidence that the named tests fail on a source, identified by commit and digest; success means every one of them failed or the tests did not compile",
+      schema: TestRedResultSchema,
       lifetime: "infinite" as const,
       garbageCollection: 20,
     },
@@ -870,6 +1135,24 @@ export const model = {
         args: z.infer<typeof SourcePathArgsSchema>,
         context: ModelContext,
       ) => await executeAndStore("test", args.sourcePath, context),
+    },
+    testOnly: {
+      description:
+        "Run only the named tests with `zig build test -Dtest-filter=<name>... --summary all`, for the short cycle while a change is made. Fails when a name matches no test or a named test did not run. Not a substitute for test.",
+      arguments: FocusedTestArgsSchema,
+      execute: async (
+        args: z.infer<typeof FocusedTestArgsSchema>,
+        context: ModelContext,
+      ) => await focusedTestsAndStore("testOnly", args, context),
+    },
+    testRed: {
+      description:
+        "Record that the named tests fail before the change that makes them pass. Runs them as testOnly does and succeeds only when every one fails, or when the tests do not compile, which redKind tells apart. Records the commit and a digest of the source.",
+      arguments: FocusedTestArgsSchema,
+      execute: async (
+        args: z.infer<typeof FocusedTestArgsSchema>,
+        context: ModelContext,
+      ) => await focusedTestsAndStore("testRed", args, context),
     },
     releaseBuild: {
       description:

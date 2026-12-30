@@ -5,10 +5,12 @@ import {
 } from "jsr:@std/assert@1.0.19";
 import { parse } from "jsr:@std/yaml@1.0.12";
 import {
+  declaredTests,
   DEFAULT_ZIG_VERSION,
   DEV_PACKAGES,
   failedStep,
   fixedArgv,
+  focusedArgv,
   minimumZigVersion,
   model,
   outOfScope,
@@ -884,4 +886,194 @@ Deno.test("packaged delivery workflow hands the reviewer the review packet", asy
     );
   }
   assertEquals(prompt.includes("cannot run commands"), true);
+});
+
+const FOCUS_SOURCE = `const std = @import("std");
+
+test "adds" {
+    try std.testing.expect(true);
+}
+
+test "says \\"no\\"" {}
+
+test {
+    _ = @import("other.zig");
+}
+
+const text =
+    \\\\test "inside a string" {}
+;
+`;
+
+async function runFocused(
+  method: "testOnly" | "testRed",
+  tests: string[],
+  reply: Record<string, unknown>,
+) {
+  const source = await Deno.makeTempDir();
+  await Deno.mkdir(`${source}/src`);
+  await Deno.mkdir(`${source}/.git`);
+  await Deno.writeTextFile(`${source}/.git/HEAD`, `${"a".repeat(40)}\n`);
+  await Deno.writeTextFile(`${source}/build.zig`, "");
+  await Deno.writeTextFile(`${source}/build.zig.zon`, "");
+  await Deno.writeTextFile(`${source}/src/a.zig`, FOCUS_SOURCE);
+  const written: Array<{ name: string; result: Record<string, unknown> }> = [];
+  const { calls, context } = fakeContext(() => ({
+    ok: true,
+    resources: [{ attributes: reply }],
+  }));
+  const execute = async () =>
+    await model.methods[method].execute({ sourcePath: source, tests }, {
+      ...context,
+      writeResource: (
+        name: string,
+        _key: string,
+        result: Record<string, unknown>,
+      ) => {
+        written.push({ name, result });
+        return Promise.resolve({});
+      },
+    });
+  try {
+    await execute();
+    await Deno.writeTextFile(`${source}/src/a.zig`, FOCUS_SOURCE + "\n");
+    await execute();
+  } finally {
+    await Deno.remove(source, { recursive: true });
+  }
+  const [first, second] = written;
+  return { calls, name: first.name, result: first.result, second };
+}
+
+const zigRun = (stderr: string, success: boolean) => ({
+  exitCode: success ? 0 : 1,
+  stdout: "",
+  stderr,
+  truncated: false,
+  success,
+});
+const failedAdds = zigRun(
+  "error: 'a.test.adds' failed:\n       expected 1, found 2\nBuild Summary: 50/53 steps succeeded (1 failed); 1/2 tests passed (1 failed)\n",
+  false,
+);
+const passedAdds = zigRun(
+  "Build Summary: 53/53 steps succeeded; 2/2 tests passed\n",
+  true,
+);
+
+Deno.test("a focused run passes each test name to Zig as its own filter", () => {
+  assertEquals(focusedArgv(["adds", "takes away"]), [
+    "zig",
+    "build",
+    "test",
+    "-Dtest-filter=adds",
+    "-Dtest-filter=takes away",
+    "--summary",
+    "all",
+  ]);
+});
+
+Deno.test("declared tests are read from the source, unnamed ones counted", () => {
+  assertEquals(declaredTests(FOCUS_SOURCE), {
+    names: ["adds", 'says "no"'],
+    unnamed: 1,
+  });
+});
+
+Deno.test("testOnly succeeds when the named tests ran and passed", async () => {
+  const { calls, name, result } = await runFocused(
+    "testOnly",
+    ["adds"],
+    passedAdds,
+  );
+  assertEquals(name, "test-only-result");
+  assertEquals(result.success, true);
+  assertEquals(result.tests, ["adds"]);
+  // One shell call for each of the helper's two runs: no rerun.
+  assertEquals(calls.length, 2);
+});
+
+Deno.test("testOnly refuses a name no test has, which Zig would pass", async () => {
+  const { calls, result } = await runFocused(
+    "testOnly",
+    ["ads"],
+    passedAdds,
+  );
+  assertEquals(calls.length, 0);
+  assertEquals(result.success, false);
+  assertEquals(String(result.error).includes('no test named "ads"'), true);
+});
+
+Deno.test("testOnly fails when a declared test did not run", async () => {
+  // Only the unnamed block ran: the file is not part of any test root.
+  const { result } = await runFocused(
+    "testOnly",
+    ["adds"],
+    zigRun("Build Summary: 53/53 steps succeeded; 1/1 tests passed\n", true),
+  );
+  assertEquals(result.success, false);
+  assertEquals(String(result.error).includes("did not all run"), true);
+});
+
+Deno.test("testOnly fails when a named test fails, without a rerun", async () => {
+  const { calls, result } = await runFocused("testOnly", ["adds"], failedAdds);
+  assertEquals(result.success, false);
+  assertEquals(result.failures, [{ test: "a.test.adds", reason: "failed" }]);
+  assertEquals(calls.length, 2);
+});
+
+Deno.test("testRed succeeds when every named test fails, and records the source", async () => {
+  const { name, result, second } = await runFocused(
+    "testRed",
+    ["adds"],
+    failedAdds,
+  );
+  assertEquals(name, "test-red-result");
+  assertEquals(result.success, true);
+  assertEquals(result.exitCode, 1);
+  assertEquals(result.redKind, "failure");
+  assertEquals(result.notRed, []);
+  assertEquals(result.headCommit, "a".repeat(40));
+  assertEquals(/^[0-9a-f]{64}$/.test(String(result.sourceSha256)), true);
+  assertEquals(second.result.sourceSha256 === result.sourceSha256, false);
+});
+
+Deno.test("testRed names a test that did not fail", async () => {
+  const { result } = await runFocused(
+    "testRed",
+    ["adds", 'says "no"'],
+    failedAdds,
+  );
+  assertEquals(result.success, false);
+  assertEquals(result.redKind, undefined);
+  assertEquals(result.notRed, ['says "no"']);
+});
+
+Deno.test("testRed fails when the tests already pass", async () => {
+  const { result } = await runFocused("testRed", ["adds"], passedAdds);
+  assertEquals(result.success, false);
+  assertEquals(result.notRed, ["adds"]);
+});
+
+Deno.test("testRed records a compile error as its own kind", async () => {
+  const { result } = await runFocused(
+    "testRed",
+    ["adds"],
+    zigRun(
+      "src/a.zig:3:9: error: use of undeclared identifier 'add'\nerror: 1 compilation errors\n",
+      false,
+    ),
+  );
+  assertEquals(result.success, true);
+  assertEquals(result.redKind, "compile");
+});
+
+Deno.test("testRed does not take another build failure for a red", async () => {
+  const { result } = await runFocused(
+    "testRed",
+    ["adds"],
+    zigRun('error: invalid option: "test-filter"\n', false),
+  );
+  assertEquals(result.success, false);
+  assertEquals(result.redKind, undefined);
 });
