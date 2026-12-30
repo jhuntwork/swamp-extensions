@@ -100,7 +100,8 @@ swamp model method run mere-pm-validation testOnly \
 A name is the exact text of `test "..."`. Zig runs a filter that matches nothing
 and reports success, so both methods refuse a name no test in `src` has, and
 `testOnly` fails when fewer tests ran than the names match, as happens when a
-file is missing from `src/all_tests.zig`. Neither runs a second time.
+file is missing from `src/all_tests.zig`, or when one was skipped. Neither runs
+a second time.
 
 `testRed` writes `test-red-result`. Its `success` means the tests are red: every
 named test failed (`redKind: failure`), or the tests did not compile

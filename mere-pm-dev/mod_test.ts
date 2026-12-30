@@ -980,6 +980,20 @@ Deno.test("declared tests are read from the source, unnamed ones counted", () =>
   });
 });
 
+Deno.test("testOnly fails when a test it ran was skipped", async () => {
+  const { result } = await runFocused(
+    "testOnly",
+    ["adds"],
+    zigRun(
+      "Build Summary: 53/53 steps succeeded; 1/2 tests passed (1 skipped)\n",
+      true,
+    ),
+  );
+  assertEquals(result.success, false);
+  assertEquals(result.exitCode, 0);
+  assertEquals(String(result.error).includes("1 skipped"), true);
+});
+
 Deno.test("testOnly succeeds when the named tests ran and passed", async () => {
   const { calls, name, result } = await runFocused(
     "testOnly",
