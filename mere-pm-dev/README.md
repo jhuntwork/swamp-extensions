@@ -37,14 +37,16 @@ extension.
 
 ## Methods
 
-| Method         | Fixed argv                                         | Purpose                                            |
-| -------------- | -------------------------------------------------- | -------------------------------------------------- |
-| `fmtCheck`     | `zig fmt --check src build.zig build.zig.zon`      | Check that the sources are formatted.              |
-| `build`        | `zig build`                                        | Build the package-manager executable.              |
-| `test`         | `zig build test --summary all`                     | Run the full source-tree test suite.               |
-| `releaseBuild` | `zig build -Doptimize=ReleaseSmall -Dcpu=baseline` | Build a portable release candidate.                |
-| `smoke`        | `./zig-out/bin/mere describe`                      | Exercise the built CLI's machine-readable surface. |
-| `reviewPacket` | none                                               | Write a change's patch for a read-only reviewer.   |
+| Method         | Fixed argv                                             | Purpose                                            |
+| -------------- | ------------------------------------------------------ | -------------------------------------------------- |
+| `fmtCheck`     | `zig fmt --check src build.zig build.zig.zon`          | Check that the sources are formatted.              |
+| `build`        | `zig build`                                            | Build the package-manager executable.              |
+| `test`         | `zig build test --summary all`                         | Run the full source-tree test suite.               |
+| `testOnly`     | `zig build test -Dtest-filter=<name>... --summary all` | Run only the named tests.                          |
+| `testRed`      | as `testOnly`                                          | Record that the named tests fail.                  |
+| `releaseBuild` | `zig build -Doptimize=ReleaseSmall -Dcpu=baseline`     | Build a portable release candidate.                |
+| `smoke`        | `./zig-out/bin/mere describe`                          | Exercise the built CLI's machine-readable surface. |
+| `reviewPacket` | none                                                   | Write a change's patch for a read-only reviewer.   |
 
 Each result retains exact argv, source path, exit code, bounded stdout/stderr,
 truncation state, duration, success state, and, for build methods, the expected
@@ -74,10 +76,43 @@ build prints its failures and summary last.
   still fails validation.
 
 Results use distinct stable resource specs and matching instance identities:
-`fmt-result`, `build-result`, `test-result`, `baseline-build-result`, and
-`smoke-result`. Composed workflows should retrieve them by `specName` and read
-the payload under `.attributes`; they must not infer result type from invocation
-order.
+`fmt-result`, `build-result`, `test-result`, `test-only-result`,
+`test-red-result`, `baseline-build-result`, and `smoke-result`. Composed
+workflows should retrieve them by `specName` and read the payload under
+`.attributes`; they must not infer result type from invocation order.
+
+## Test first
+
+`testOnly` and `testRed` run only the tests named in `tests`, which takes a
+couple of seconds after an edit where the full suite takes most of a minute.
+They need a Mere source whose `build.zig` has the `test-filter` option.
+
+```sh
+swamp model method run mere-pm-validation testRed \
+  --input sourcePath=/path/to/mere-worktree \
+  --input 'tests=["harden names the entry it could not open"]'
+# make the change, then
+swamp model method run mere-pm-validation testOnly \
+  --input sourcePath=/path/to/mere-worktree \
+  --input 'tests=["harden names the entry it could not open"]'
+```
+
+A name is the exact text of `test "..."`. Zig runs a filter that matches nothing
+and reports success, so both methods refuse a name no test in `src` has, and
+`testOnly` fails when fewer tests ran than the names match, as happens when a
+file is missing from `src/all_tests.zig`. Neither runs a second time.
+
+`testRed` writes `test-red-result`. Its `success` means the tests are red: every
+named test failed (`redKind: failure`), or the tests did not compile
+(`redKind: compile`), which is weaker, since a mistake in the test looks the
+same as a function that does not exist yet. Read `errors` or `failures` to see
+that they fail for the reason you expect. `notRed` names the tests that did not
+fail, and `exitCode` stays Zig's. `headCommit` and `sourceSha256`, a digest of
+the build files, `src` and `test`, say which source was red. They show that a
+red was recorded, not that the test was written before the change.
+
+`testOnly` writes `test-only-result`. It does not replace `test`, which runs
+everything.
 
 ## Review packets
 
