@@ -442,6 +442,37 @@ export async function runInShell(
   return attributes as ShellResult;
 }
 
+const COMMAND_STARTS = "--- mere-pm-dev: command starts ---";
+
+/**
+ * Run `argv` as runInShell does, but return only what the command itself wrote
+ * to stderr. `mere shell` reports building or refreshing its profile there
+ * first, so the command is started by a shell that marks where that ends.
+ * Without the mark the command never started, and all of stderr is kept to say
+ * why.
+ */
+export async function runWithOwnStderr(
+  argv: string[],
+  cwd: string,
+  context: ModelContext,
+): Promise<ShellResult> {
+  const output = await runInShell(
+    [
+      "/bin/sh",
+      "-c",
+      'printf "%s\\n" "$0" >&2; exec "$@"',
+      COMMAND_STARTS,
+      ...argv,
+    ],
+    cwd,
+    context,
+  );
+  const mark = `${COMMAND_STARTS}\n`;
+  const at = output.stderr.indexOf(mark);
+  if (at < 0) return output;
+  return { ...output, stderr: output.stderr.slice(at + mark.length) };
+}
+
 async function requireSourceTree(sourcePath: string): Promise<void> {
   const stat = await Deno.stat(sourcePath);
   if (!stat.isDirectory) {
@@ -513,7 +544,8 @@ async function execute(
   const start = performance.now();
   await requireSourceTree(sourcePath);
   if (argv[0] === "zig") await requireMatchingZig(sourcePath, context);
-  const output = await runInShell(argv, sourcePath, context);
+  const run = method === "smoke" ? runWithOwnStderr : runInShell;
+  const output = await run(argv, sourcePath, context);
   const result = commandResult(
     sourcePath,
     argv,
@@ -925,7 +957,7 @@ function logCompletion(
 /** Source-tree validation for the Mere package manager itself. */
 export const model = {
   type: "@jeremy/mere-pm-dev",
-  version: "2026.12.30.1",
+  version: "2027.01.01.1",
   description:
     "Build and validate an explicit Mere package-manager source tree using fixed Zig commands run in a Mere shell namespace, and prepare a change's patch for a read-only reviewer.",
   globalArguments: GlobalArgsSchema,
@@ -1056,6 +1088,12 @@ export const model = {
       upgradeAttributes: (
         old: Record<string, unknown>,
       ): Record<string, unknown> => old,
+    },
+    {
+      toVersion: "2027.01.01.1",
+      description:
+        "Keep only the built CLI's own stderr in smoke-result, without the Mere shell's profile messages.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
   resources: {

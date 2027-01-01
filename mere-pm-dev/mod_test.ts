@@ -18,6 +18,7 @@ import {
   resultIdentity,
   REVIEW_PATCH_RELATIVE_PATH,
   runInShell,
+  runWithOwnStderr,
   truncate,
   writeReviewPacket,
   zigMismatch,
@@ -424,6 +425,102 @@ Deno.test("commands run in the named mere-shell with the default dev packages", 
     workdir: "/work/mere",
   });
   assertEquals(DEV_PACKAGES.includes("zig"), true);
+});
+
+// What Mere 0.30.0 writes to stderr before it runs the command.
+const SHELL_MESSAGES =
+  "install shell-90b042243769\n  profile is already up to date\n";
+
+/** Run the command for real, as a Mere shell that first reports its profile. */
+function messagingShell(started = true) {
+  return fakeContext((options) => {
+    const { argv } = options.arguments as { argv: string[] };
+    const output = started
+      // swamp-quality-ignore deno-command: runs the test's own argv
+      ? new Deno.Command(argv[0], { args: argv.slice(1) }).outputSync()
+      : { code: 1, stdout: new Uint8Array(), stderr: new Uint8Array() };
+    const text = new TextDecoder();
+    return {
+      ok: true,
+      resources: [{
+        attributes: {
+          exitCode: output.code,
+          stdout: text.decode(output.stdout),
+          stderr: SHELL_MESSAGES + text.decode(output.stderr),
+          truncated: false,
+          success: output.code === 0,
+        },
+      }],
+    };
+  });
+}
+
+Deno.test("the shell's own messages are not the command's stderr", async () => {
+  const { context } = messagingShell();
+  const quiet = await runWithOwnStderr(["echo", "a  b", "$0"], "/w", context);
+  assertEquals(quiet.stdout, "a  b $0\n");
+  assertEquals(quiet.stderr, "");
+  assertEquals(quiet.success, true);
+});
+
+Deno.test("what the command writes to stderr is kept, with its exit code", async () => {
+  const { context } = messagingShell();
+  const noisy = await runWithOwnStderr(
+    ["sh", "-c", "echo warning >&2; exit 3"],
+    "/w",
+    context,
+  );
+  assertEquals(noisy.stderr, "warning\n");
+  assertEquals(noisy.exitCode, 3);
+});
+
+Deno.test("a shell that never starts the command keeps its messages", async () => {
+  const { context } = messagingShell(false);
+  const failed = await runWithOwnStderr(["true"], "/w", context);
+  assertEquals(failed.stderr, SHELL_MESSAGES);
+  assertEquals(failed.success, false);
+});
+
+Deno.test("smoke records the exact argv and only the built CLI's stderr", async () => {
+  const source = await Deno.makeTempDir();
+  const written: Record<string, unknown>[] = [];
+  try {
+    await Deno.writeTextFile(`${source}/build.zig`, "");
+    await Deno.writeTextFile(`${source}/build.zig.zon`, "");
+    const { calls, context } = fakeContext((options) => {
+      const { argv } = options.arguments as { argv: string[] };
+      return {
+        ok: true,
+        resources: [{
+          attributes: {
+            exitCode: 0,
+            stdout: "{}",
+            // argv[3] is the mark the starting shell prints.
+            stderr: `${SHELL_MESSAGES}${argv[3]}\n`,
+            truncated: false,
+            success: true,
+          },
+        }],
+      };
+    });
+    await model.methods.smoke.execute({ sourcePath: source }, {
+      ...context,
+      writeResource: (
+        _name: string,
+        _key: string,
+        attributes: Record<string, unknown>,
+      ) => {
+        written.push(attributes);
+        return Promise.resolve({});
+      },
+    });
+    assertEquals(calls.length, 1);
+  } finally {
+    await Deno.remove(source, { recursive: true });
+  }
+  assertEquals(written[0].argv, fixedArgv("smoke"));
+  assertEquals(written[0].stderr, "");
+  assertEquals(written[0].success, true);
 });
 
 Deno.test("shell and packages can be overridden per definition", async () => {
