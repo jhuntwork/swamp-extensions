@@ -54,6 +54,11 @@ binary path. `releaseBuild` additionally records `baseline: true`. Captured
 output is capped at 1 MiB; a capped capture keeps its start and its end, since a
 build prints its failures and summary last.
 
+`smoke` keeps only what the built CLI wrote to stderr. The Mere shell reports
+building or refreshing its profile there before the command starts, and those
+lines are left out, so `mere-change` can require an empty stderr whichever Mere
+release the shell uses.
+
 `test` also records what the output says about the run:
 
 - `failures`: each test the Zig build runner reported as not passing, as
